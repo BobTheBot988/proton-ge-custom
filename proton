@@ -2456,6 +2456,28 @@ class Session:
             return b"rDlPtS" in data or b"Inno Setup Setup Data" in data or data[0x30:0x34] == b"Inno"
         return False
 
+    def is_bo7_kronos_launch(self):
+        names = ("kronoslauncher.exe", "cod25-cod.exe", "codcrashhandler.exe")
+        for arg in sys.argv[2:]:
+            name = os.path.basename(arg.replace("\\", "/")).lower()
+            if name in names:
+                return True
+        return False
+
+    def bo7_kronos_game_dir(self):
+        game_dir = self.env.get("KRONOS_GAME_DIR")
+        if not game_dir:
+            for arg in sys.argv[2:]:
+                path = os.path.abspath(arg)
+                if os.path.basename(path).lower() == "kronoslauncher.exe":
+                    candidate = os.path.join(os.path.dirname(path), "cod25")
+                    if os.path.isdir(candidate):
+                        game_dir = candidate
+                    break
+        if not game_dir or not os.path.isdir(game_dir):
+            return None
+        return os.path.abspath(game_dir)
+
     def generate_fex_app_config(self):
         """
         Translate some environment variables into FEX config which is in files.
@@ -3201,6 +3223,30 @@ class Session:
 
         if update_prefix_files:
             g_compatdata.setup_prefix()
+
+        if self.is_bo7_kronos_launch():
+            self.env.setdefault("WINEHAGS", "1")
+            if file_exists(g_compatdata.prefix_dir, follow_symlinks=True):
+                poke_file = os.path.join(g_compatdata.prefix_dir, "drive_c", "bo7-poke.on")
+                try:
+                    if not file_exists(poke_file, follow_symlinks=False):
+                        with open(poke_file, "w") as f:
+                            f.write("Echo is OFF\n")
+                except OSError as e:
+                    log("Failed to create BO7 Randgrid marker " + poke_file + ": " + str(e))
+                game_dir = self.bo7_kronos_game_dir()
+                if game_dir:
+                    win_game_dir = "Z:" + game_dir.replace("/", "\\")
+                    try:
+                        current = subprocess.check_output(
+                            [g_proton.wine_bin, "reg", "query", r"HKCU\Software\Kronos\Launcher", "/v", "GameDir"],
+                            env=self.env, stderr=subprocess.DEVNULL, text=True)
+                    except Exception:
+                        current = ""
+                    if win_game_dir not in current:
+                        self.run_proc([g_proton.wine_bin, "reg", "add", r"HKCU\Software\Kronos\Launcher",
+                                       "/v", "GameDir", "/t", "REG_SZ", "/d", win_game_dir, "/f"])
+
         g_compatdata.sync_appcache()
 
         if "fsr4hud" in self.compat_config:

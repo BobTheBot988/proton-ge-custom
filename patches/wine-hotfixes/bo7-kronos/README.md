@@ -57,17 +57,18 @@ Patch order
 Runtime notes
 -------------
 
-- Run with WINEHAGS=1 (the r6 run-kronos.sh default) for HAGS reporting,
-  e.g. Steam launch option `WINEHAGS=1 %command%`. WINEHAGS=0/unset restores
-  the "not handled" result. The registry value HwSchMode=2 is an independent
-  NVIDIA/Streamline compatibility hint and does not replace the WineHAGS
-  query.
-- Create C:\bo7-poke.on in the prefix for the Randgrid process-table
-  workaround; without it the driver workaround remains disabled. For a
-  Proton/Steam prefix:
-  `touch "$STEAM_COMPAT_DATA_PATH/pfx/drive_c/bo7-poke.on"`.
-  For a standalone Wine prefix:
+- Proton automatically defaults `WINEHAGS=1` and creates
+  `C:\bo7-poke.on` when launching `KronosLauncher.exe`, `cod25-cod.exe` or
+  `codcrashhandler.exe`; `WINEHAGS=0` still disables HAGS reporting. For
+  standalone Wine, run with `WINEHAGS=1` yourself (e.g. Steam launch option
+  `WINEHAGS=1 %command%`) and create the marker with
   `touch "$WINEPREFIX/drive_c/bo7-poke.on"`.
+- Proton also populates `HKCU\Software\Kronos\Launcher\GameDir` when
+  `KRONOS_GAME_DIR` points at a `cod25` directory (or when `cod25` sits next
+  to `KronosLauncher.exe`), e.g. launch option
+  `KRONOS_GAME_DIR="/media/games/BO7-Kronos/Kronos Depot Downloader/cod25" %command%`.
+- The registry value HwSchMode=2 is an independent NVIDIA/Streamline
+  compatibility hint and does not replace the WineHAGS query.
 - Existing prefixes need `wineboot -u` after switching to this Wine build so
   the new builtin ci.dll is copied into system32; fresh prefixes get it
   automatically. Do not set a `ci=native` override unless using the standalone
