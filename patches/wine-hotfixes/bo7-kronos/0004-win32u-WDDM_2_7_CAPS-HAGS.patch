@@ -1,6 +1,6 @@
 --- a/dlls/win32u/d3dkmt.c
 +++ b/dlls/win32u/d3dkmt.c
-@@ -775,46 +775,21 @@
+@@ -775,47 +775,21 @@
      }
      case KMTQAITYPE_WDDM_2_7_CAPS:
      {
@@ -10,12 +10,13 @@
 -        struct vulkan_instance *instance;
 -        D3DKMT_WDDM_2_7_CAPS *data;
 -        const char *e;
--        if (!(adapter = get_d3dkmt_object( desc->hAdapter, D3DKMT_ADAPTER ))) return STATUS_INVALID_PARAMETER;
--        if (!(physical_device = adapter->physical_device)) return STATUS_INVALID_PARAMETER;
--        instance = physical_device->instance;
 +        D3DKMT_WDDM_2_7_CAPS *data = desc->pPrivateDriverData;
 +        const char *hags = getenv( "WINEHAGS" );
  
+-        if (!(adapter = get_d3dkmt_object( desc->hAdapter, D3DKMT_ADAPTER ))) return STATUS_INVALID_PARAMETER;
+-        if (!(physical_device = adapter->physical_device)) return STATUS_INVALID_PARAMETER;
+-        instance = physical_device->instance;
+-
 -        memset( &driverProperties, 0, sizeof(driverProperties) );
 -        memset( &properties2, 0, sizeof(properties2) );
 -        driverProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES_KHR;
