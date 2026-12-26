@@ -1,0 +1,472 @@
+--- a/dlls/bcrypt/bcrypt_internal.h
++++ b/dlls/bcrypt/bcrypt_internal.h
+@@ -97,6 +97,7 @@
+     ECC_CURVE_P256R1,
+     ECC_CURVE_P384R1,
+     ECC_CURVE_P521R1,
++    ECC_CURVE_P224R1,
+ };
+ 
+ struct algorithm
+--- a/dlls/bcrypt/bcrypt_main.c
++++ b/dlls/bcrypt/bcrypt_main.c
+@@ -768,7 +768,12 @@
+     case ALG_ID_ECDSA:
+         if (!wcscmp( prop, BCRYPT_ECC_CURVE_NAME ))
+         {
+-            if (!wcscmp( (WCHAR *)value, BCRYPT_ECC_CURVE_SECP256R1 ))
++            if (!wcscmp( (WCHAR *)value, BCRYPT_ECC_CURVE_NISTP224 ))
++            {
++                alg->curve_id = ECC_CURVE_P224R1;
++                return STATUS_SUCCESS;
++            }
++            else if (!wcscmp( (WCHAR *)value, BCRYPT_ECC_CURVE_SECP256R1 ))
+             {
+                 alg->curve_id = ECC_CURVE_P256R1;
+                 return STATUS_SUCCESS;
+@@ -1144,6 +1149,7 @@
+ {
+     switch (curve_id)
+     {
++    case ECC_CURVE_P224R1: return 224;
+     case ECC_CURVE_P256R1: return 256;
+     case ECC_CURVE_P384R1: return 384;
+     case ECC_CURVE_P521R1: return 521;
+@@ -1768,6 +1774,31 @@
+     return STATUS_SUCCESS;
+ }
+ 
++static NTSTATUS get_generic_ecc_params( const struct algorithm *alg, BOOL private, DWORD *bitlen,
++                                        enum ecc_curve_id *curve, DWORD *magic )
++{
++    *curve = alg->curve_id;
++    switch (alg->curve_id)
++    {
++    case ECC_CURVE_P224R1: *bitlen = 224; break;
++    case ECC_CURVE_P256R1: *bitlen = 256; break;
++    case ECC_CURVE_P384R1: *bitlen = 384; break;
++    case ECC_CURVE_P521R1: *bitlen = 521; break;
++    default:
++        FIXME( "unsupported generic ECC curve %u\n", alg->curve_id );
++        return STATUS_NOT_SUPPORTED;
++    }
++
++    if (alg->id == ALG_ID_ECDH)
++        *magic = private ? BCRYPT_ECDH_PRIVATE_GENERIC_MAGIC : BCRYPT_ECDH_PUBLIC_GENERIC_MAGIC;
++    else if (alg->id == ALG_ID_ECDSA)
++        *magic = private ? BCRYPT_ECDSA_PRIVATE_GENERIC_MAGIC : BCRYPT_ECDSA_PUBLIC_GENERIC_MAGIC;
++    else
++        return STATUS_NOT_SUPPORTED;
++
++    return STATUS_SUCCESS;
++}
++
+ static NTSTATUS key_import_pair( struct algorithm *alg, const WCHAR *type, BCRYPT_KEY_HANDLE *ret_key, UCHAR *input,
+                                  ULONG input_len )
+ {
+@@ -1786,6 +1817,11 @@
+ 
+         switch (alg->id)
+         {
++        case ALG_ID_ECDH:
++        case ALG_ID_ECDSA:
++            if ((status = get_generic_ecc_params( alg, FALSE, &bitlen, &curve, &magic ))) return status;
++            break;
++
+         case ALG_ID_ECDH_P256:
+             bitlen = 256;
+             curve = ECC_CURVE_P256R1;
+@@ -1852,6 +1888,11 @@
+ 
+         switch (alg->id)
+         {
++        case ALG_ID_ECDH:
++        case ALG_ID_ECDSA:
++            if ((status = get_generic_ecc_params( alg, TRUE, &bitlen, &curve, &magic ))) return status;
++            break;
++
+         case ALG_ID_ECDH_P256:
+             bitlen = 256;
+             curve = ECC_CURVE_P256R1;
+@@ -2261,9 +2302,11 @@
+ 
+     switch (blob->Magic)
+     {
++    case BCRYPT_ECDH_PUBLIC_GENERIC_MAGIC:
+     case BCRYPT_ECDH_PUBLIC_P256_MAGIC:
+     case BCRYPT_ECDH_PUBLIC_P384_MAGIC:
+     case BCRYPT_ECDH_PUBLIC_P521_MAGIC:
++    case BCRYPT_ECDSA_PUBLIC_GENERIC_MAGIC:
+     case BCRYPT_ECDSA_PUBLIC_P256_MAGIC:
+     case BCRYPT_ECDSA_PUBLIC_P384_MAGIC:
+     case BCRYPT_ECDSA_PUBLIC_P521_MAGIC:
+--- a/dlls/bcrypt/gnutls.c
++++ b/dlls/bcrypt/gnutls.c
+@@ -1045,18 +1045,19 @@
+     switch (key->alg_id)
+     {
+     case ALG_ID_ECDH:
++        magic = BCRYPT_ECDH_PUBLIC_GENERIC_MAGIC;
+         switch (key->u.a.curve_id)
+         {
++        case ECC_CURVE_P224R1:
++            size = 28;
++            break;
+         case ECC_CURVE_P256R1:
+-            magic = BCRYPT_ECDH_PUBLIC_P256_MAGIC;
+             size = 32;
+             break;
+         case ECC_CURVE_P384R1:
+-            magic = BCRYPT_ECDH_PUBLIC_P384_MAGIC;
+             size = 48;
+             break;
+         case ECC_CURVE_P521R1:
+-            magic = BCRYPT_ECDH_PUBLIC_P521_MAGIC;
+             size = 66;
+             break;
+         default:
+@@ -1081,18 +1082,19 @@
+         break;
+ 
+     case ALG_ID_ECDSA:
++        magic = BCRYPT_ECDSA_PUBLIC_GENERIC_MAGIC;
+         switch (key->u.a.curve_id)
+         {
++        case ECC_CURVE_P224R1:
++            size = 28;
++            break;
+         case ECC_CURVE_P256R1:
+-            magic = BCRYPT_ECDSA_PUBLIC_P256_MAGIC;
+             size = 32;
+             break;
+         case ECC_CURVE_P384R1:
+-            magic = BCRYPT_ECDSA_PUBLIC_P384_MAGIC;
+             size = 48;
+             break;
+         case ECC_CURVE_P521R1:
+-            magic = BCRYPT_ECDSA_PUBLIC_P521_MAGIC;
+             size = 66;
+             break;
+         default:
+@@ -1132,7 +1134,8 @@
+         return STATUS_INTERNAL_ERROR;
+     }
+ 
+-    if (curve != GNUTLS_ECC_CURVE_SECP256R1 && curve != GNUTLS_ECC_CURVE_SECP384R1 && curve != GNUTLS_ECC_CURVE_SECP521R1)
++    if (curve != GNUTLS_ECC_CURVE_SECP224R1 && curve != GNUTLS_ECC_CURVE_SECP256R1 &&
++        curve != GNUTLS_ECC_CURVE_SECP384R1 && curve != GNUTLS_ECC_CURVE_SECP521R1)
+     {
+         FIXME( "curve %u not supported\n", curve );
+         free( x.data ); free( y.data );
+@@ -1570,6 +1573,9 @@
+         pk_alg = GNUTLS_PK_ECC;
+         switch (key->u.a.curve_id)
+         {
++        case ECC_CURVE_P224R1:
++            bitlen = GNUTLS_CURVE_TO_BITS( GNUTLS_ECC_CURVE_SECP224R1 );
++            break;
+         case ECC_CURVE_P256R1:
+             bitlen = GNUTLS_CURVE_TO_BITS( GNUTLS_ECC_CURVE_SECP256R1 );
+             break;
+@@ -1650,18 +1656,19 @@
+     switch (key->alg_id)
+     {
+     case ALG_ID_ECDH:
++        magic = BCRYPT_ECDH_PRIVATE_GENERIC_MAGIC;
+         switch (key->u.a.curve_id)
+         {
++        case ECC_CURVE_P224R1:
++            size = 28;
++            break;
+         case ECC_CURVE_P256R1:
+-            magic = BCRYPT_ECDH_PRIVATE_P256_MAGIC;
+             size = 32;
+             break;
+         case ECC_CURVE_P384R1:
+-            magic = BCRYPT_ECDH_PRIVATE_P384_MAGIC;
+             size = 48;
+             break;
+         case ECC_CURVE_P521R1:
+-            magic = BCRYPT_ECDH_PRIVATE_P521_MAGIC;
+             size = 66;
+             break;
+         default:
+@@ -1686,18 +1693,19 @@
+         break;
+ 
+     case ALG_ID_ECDSA:
++        magic = BCRYPT_ECDSA_PRIVATE_GENERIC_MAGIC;
+         switch (key->u.a.curve_id)
+         {
++        case ECC_CURVE_P224R1:
++            size = 28;
++            break;
+         case ECC_CURVE_P256R1:
+-            magic = BCRYPT_ECDSA_PRIVATE_P256_MAGIC;
+             size = 32;
+             break;
+         case ECC_CURVE_P384R1:
+-            magic = BCRYPT_ECDSA_PRIVATE_P384_MAGIC;
+             size = 48;
+             break;
+         case ECC_CURVE_P521R1:
+-            magic = BCRYPT_ECDSA_PRIVATE_P521_MAGIC;
+             size = 66;
+             break;
+         default:
+@@ -1734,7 +1742,8 @@
+         return STATUS_INTERNAL_ERROR;
+     }
+ 
+-    if (curve != GNUTLS_ECC_CURVE_SECP256R1 && curve != GNUTLS_ECC_CURVE_SECP384R1 && curve != GNUTLS_ECC_CURVE_SECP521R1)
++    if (curve != GNUTLS_ECC_CURVE_SECP224R1 && curve != GNUTLS_ECC_CURVE_SECP256R1 &&
++        curve != GNUTLS_ECC_CURVE_SECP384R1 && curve != GNUTLS_ECC_CURVE_SECP521R1)
+     {
+         FIXME( "curve %u not supported\n", curve );
+         free( x.data ); free( y.data ); free( d.data );
+@@ -1768,6 +1777,28 @@
+ 
+     switch (key->alg_id)
+     {
++    case ALG_ID_ECDH:
++    case ALG_ID_ECDSA:
++        switch (key->u.a.curve_id)
++        {
++        case ECC_CURVE_P224R1:
++            curve = GNUTLS_ECC_CURVE_SECP224R1;
++            break;
++        case ECC_CURVE_P256R1:
++            curve = GNUTLS_ECC_CURVE_SECP256R1;
++            break;
++        case ECC_CURVE_P384R1:
++            curve = GNUTLS_ECC_CURVE_SECP384R1;
++            break;
++        case ECC_CURVE_P521R1:
++            curve = GNUTLS_ECC_CURVE_SECP521R1;
++            break;
++        default:
++            FIXME( "unsupported ECC curve %u\n", key->u.a.curve_id );
++            return STATUS_NOT_IMPLEMENTED;
++        }
++        break;
++
+     case ALG_ID_ECDH_P256:
+     case ALG_ID_ECDSA_P256:
+         curve = GNUTLS_ECC_CURVE_SECP256R1;
+@@ -2040,6 +2071,28 @@
+ 
+     switch (key->alg_id)
+     {
++    case ALG_ID_ECDH:
++    case ALG_ID_ECDSA:
++        switch (key->u.a.curve_id)
++        {
++        case ECC_CURVE_P224R1:
++            curve = GNUTLS_ECC_CURVE_SECP224R1;
++            break;
++        case ECC_CURVE_P256R1:
++            curve = GNUTLS_ECC_CURVE_SECP256R1;
++            break;
++        case ECC_CURVE_P384R1:
++            curve = GNUTLS_ECC_CURVE_SECP384R1;
++            break;
++        case ECC_CURVE_P521R1:
++            curve = GNUTLS_ECC_CURVE_SECP521R1;
++            break;
++        default:
++            FIXME( "unsupported ECC curve %u\n", key->u.a.curve_id );
++            return STATUS_NOT_IMPLEMENTED;
++        }
++        break;
++
+     case ALG_ID_ECDH_P256:
+     case ALG_ID_ECDSA_P256:
+         curve = GNUTLS_ECC_CURVE_SECP256R1; break;
+@@ -2447,6 +2500,7 @@
+ {
+     switch (key->alg_id)
+     {
++    case ALG_ID_ECDSA:
+     case ALG_ID_ECDSA_P256:
+     case ALG_ID_ECDSA_P384:
+     case ALG_ID_ECDSA_P521:
+@@ -2514,6 +2568,7 @@
+ 
+     switch (key->alg_id)
+     {
++    case ALG_ID_ECDSA:
+     case ALG_ID_ECDSA_P256:
+     case ALG_ID_ECDSA_P384:
+     case ALG_ID_ECDSA_P521:
+@@ -2524,8 +2579,10 @@
+         switch (params->hash_len)
+         {
+         case 20: hash_alg = GNUTLS_DIG_SHA1; break;
++        case 28: hash_alg = GNUTLS_DIG_SHA224; break;
+         case 32: hash_alg = GNUTLS_DIG_SHA256; break;
+         case 48: hash_alg = GNUTLS_DIG_SHA384; break;
++        case 64: hash_alg = GNUTLS_DIG_SHA512; break;
+ 
+         default:
+             FIXME( "hash size %u not yet supported\n", params->hash_len );
+@@ -2605,24 +2662,25 @@
+     return (ret < 0) ? STATUS_INVALID_SIGNATURE : STATUS_SUCCESS;
+ }
+ 
+-static unsigned int get_signature_length( enum alg_id id )
++static unsigned int get_signature_length( const struct key *key )
+ {
+-    switch (id)
++    switch (key->alg_id)
+     {
++    case ALG_ID_ECDSA:      return len_from_bitlen( key->u.a.bitlen ) * 2;
+     case ALG_ID_ECDSA_P256: return 64;
+     case ALG_ID_ECDSA_P384: return 96;
+     case ALG_ID_ECDSA_P521: return 132;
+     case ALG_ID_DSA:        return 40;
+     default:
+-        FIXME( "unhandled algorithm %u\n", id );
++        FIXME( "unhandled algorithm %u\n", key->alg_id );
+         return 0;
+     }
+ }
+ 
+-static NTSTATUS format_gnutls_signature( enum alg_id type, gnutls_datum_t signature,
++static NTSTATUS format_gnutls_signature( const struct key *key, gnutls_datum_t signature,
+                                          UCHAR *output, ULONG output_len, ULONG *ret_len )
+ {
+-    switch (type)
++    switch (key->alg_id)
+     {
+     case ALG_ID_RSA:
+     case ALG_ID_RSA_SIGN:
+@@ -2632,13 +2690,14 @@
+         if (output) memcpy( output, signature.data, signature.size );
+         return STATUS_SUCCESS;
+     }
++    case ALG_ID_ECDSA:
+     case ALG_ID_ECDSA_P256:
+     case ALG_ID_ECDSA_P384:
+     case ALG_ID_ECDSA_P521:
+     case ALG_ID_DSA:
+     {
+         int err;
+-        unsigned int sig_len = get_signature_length( type );
++        unsigned int sig_len = get_signature_length( key );
+         gnutls_datum_t r, s; /* format as r||s */
+ 
+         if ((err = pgnutls_decode_rs_value( &signature, &r, &s )))
+@@ -2701,12 +2760,14 @@
+     NTSTATUS status;
+     int ret;
+ 
+-    if (key->alg_id == ALG_ID_ECDSA_P256 || key->alg_id == ALG_ID_ECDSA_P384 || key->alg_id == ALG_ID_ECDSA_P521)
++    if (key->alg_id == ALG_ID_ECDSA || key->alg_id == ALG_ID_ECDSA_P256 || key->alg_id == ALG_ID_ECDSA_P384 ||
++        key->alg_id == ALG_ID_ECDSA_P521)
+     {
+         /* With ECDSA, we find the digest algorithm from the hash length, and verify it */
+         switch (params->input_len)
+         {
+         case 20: hash_alg = GNUTLS_DIG_SHA1; break;
++        case 28: hash_alg = GNUTLS_DIG_SHA224; break;
+         case 32: hash_alg = GNUTLS_DIG_SHA256; break;
+         case 48: hash_alg = GNUTLS_DIG_SHA384; break;
+         case 64: hash_alg = GNUTLS_DIG_SHA512; break;
+@@ -2788,7 +2849,11 @@
+ 
+     if (!params->output)
+     {
+-        *params->ret_len = len_from_bitlen( key->u.a.bitlen );
++        if (key->alg_id == ALG_ID_ECDSA || key->alg_id == ALG_ID_ECDSA_P256 ||
++            key->alg_id == ALG_ID_ECDSA_P384 || key->alg_id == ALG_ID_ECDSA_P521)
++            *params->ret_len = get_signature_length( key );
++        else
++            *params->ret_len = len_from_bitlen( key->u.a.bitlen );
+         return STATUS_SUCCESS;
+     }
+     if (!key_data(key)->a.privkey) return STATUS_INVALID_PARAMETER;
+@@ -2805,7 +2870,7 @@
+         return STATUS_INTERNAL_ERROR;
+     }
+ 
+-    status = format_gnutls_signature( key->alg_id, signature, params->output, params->output_len, params->ret_len );
++    status = format_gnutls_signature( key, signature, params->output, params->output_len, params->ret_len );
+     free( signature.data );
+     return status;
+ }
+@@ -3574,6 +3639,7 @@
+             return STATUS_NOT_IMPLEMENTED;
+ #endif
+ 
++        case ALG_ID_ECDH:
+         case ALG_ID_ECDH_P256:
+         case ALG_ID_ECDH_P384:
+         case ALG_ID_ECDH_P521:
+@@ -3599,22 +3665,28 @@
+                 return STATUS_NOT_IMPLEMENTED;
+             }
+ 
+-            if (priv_key->alg_id == ALG_ID_ECDH_P256)
++            switch (priv_key->u.a.curve_id)
+             {
++            case ECC_CURVE_P224R1:
++                pubkey_format = "NIST P-224";
++                key_length = 28;
++                break;
++            case ECC_CURVE_P256R1:
+                 pubkey_format = "NIST P-256";
+                 key_length = 32;
+-            }
+-            else if (priv_key->alg_id == ALG_ID_ECDH_P384)
+-            {
++                break;
++            case ECC_CURVE_P384R1:
+                 pubkey_format = "NIST P-384";
+                 key_length = 48;
+-            }
+-            else if (priv_key->alg_id == ALG_ID_ECDH_P521)
+-            {
++                break;
++            case ECC_CURVE_P521R1:
+                 pubkey_format = "NIST P-521";
+                 key_length = 66;
++                break;
++            default:
++                ERR( "unsupported curve %u\n", priv_key->u.a.curve_id );
++                return STATUS_NOT_IMPLEMENTED;
+             }
+-            else return STATUS_NOT_IMPLEMENTED;
+ 
+             if (key_length != len_from_bitlen( priv_key->u.a.bitlen ))
+             {
+--- a/include/bcrypt.h
++++ b/include/bcrypt.h
+@@ -119,6 +119,7 @@
+ #define BCRYPT_CHAIN_MODE_GCM       L"ChainingModeGCM"
+ 
+ #define BCRYPT_ECC_CURVE_NAME             L"ECCCurveName"
++#define BCRYPT_ECC_CURVE_NISTP224         L"nistP224"
+ #define BCRYPT_ECC_CURVE_BRAINPOOLP256R1  L"brainpoolP256r1"
+ #define BCRYPT_ECC_CURVE_SECP256R1        L"secP256r1"
+ #define BCRYPT_ECC_CURVE_SECP384R1        L"secP384r1"
+@@ -212,6 +213,7 @@
+ static const WCHAR BCRYPT_CHAIN_MODE_GCM[] = {'C','h','a','i','n','i','n','g','M','o','d','e','G','C','M',0};
+ 
+ static const WCHAR BCRYPT_ECC_CURVE_NAME[] = {'E','C','C','C','u','r','v','e','N','a','m','e',0};
++static const WCHAR BCRYPT_ECC_CURVE_NISTP224[] = {'n','i','s','t','P','2','2','4',0};
+ static const WCHAR BCRYPT_ECC_CURVE_BRAINPOOLP256R1[] = {'b','r','a','i','n','p','o','o','l','P','2','5','6','r','1',0};
+ static const WCHAR BCRYPT_ECC_CURVE_SECP256R1[] = {'s','e','c','P','2','5','6','r','1',0};
+ static const WCHAR BCRYPT_ECC_CURVE_SECP384R1[] = {'s','e','c','P','3','8','4','r','1',0};
+@@ -240,6 +242,12 @@
+ #define BCRYPT_ECDH_PUBLIC_P521_MAGIC  0x354b4345
+ #define BCRYPT_ECDH_PRIVATE_P521_MAGIC 0x364b4345
+ 
++#define BCRYPT_ECDH_PUBLIC_GENERIC_MAGIC  0x504b4345
++#define BCRYPT_ECDH_PRIVATE_GENERIC_MAGIC 0x564b4345
++
++#define BCRYPT_ECDSA_PUBLIC_GENERIC_MAGIC  0x50444345
++#define BCRYPT_ECDSA_PRIVATE_GENERIC_MAGIC 0x56444345
++
+ #define BCRYPT_CIPHER_OPERATION                 0x00000001
+ #define BCRYPT_HASH_OPERATION                   0x00000002
+ #define BCRYPT_ASYMMETRIC_ENCRYPTION_OPERATION  0x00000004

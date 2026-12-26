@@ -1,0 +1,958 @@
+--- a/dlls/ntoskrnl.exe/ntoskrnl.c
++++ b/dlls/ntoskrnl.exe/ntoskrnl.c
+@@ -26,6 +26,7 @@
+ #include "ntoskrnl_private.h"
+ #include "excpt.h"
+ #include "winreg.h"
++#include "wine/exception.h"
+ #include "ntsecapi.h"
+ #include "evntprov.h"
+ #include "ddk/csq.h"
+@@ -39,8 +40,25 @@
+ ULONG InitSafeBootMode = 0;
+ USHORT NtBuildNumber = 0;
+ 
++extern LIST_ENTRY PsLoadedModuleList;
+ extern LONG CALLBACK vectored_handler( EXCEPTION_POINTERS *ptrs );
+ 
++#ifndef FILE_VALID_OPTION_FLAGS
++#define FILE_VALID_OPTION_FLAGS 0x00ffffff
++#endif
++#ifndef FO_GENERATE_AUDIT_ON_CLOSE
++#define FO_GENERATE_AUDIT_ON_CLOSE 0x00000400
++#endif
++#ifndef FO_SYNCHRONOUS_IO
++#define FO_SYNCHRONOUS_IO 0x00000002
++#endif
++#ifndef FO_REMOTE_ORIGIN
++#define FO_REMOTE_ORIGIN 0x01000000
++#endif
++#ifndef MM_COPY_MEMORY_VIRTUAL
++#define MM_COPY_MEMORY_VIRTUAL 0x00000002
++#endif
++
+ KSYSTEM_TIME KeTickCount = { 0, 0, 0 };
+ 
+ typedef struct _KSERVICE_TABLE_DESCRIPTOR
+@@ -53,6 +71,8 @@
+ 
+ KSERVICE_TABLE_DESCRIPTOR KeServiceDescriptorTable[4] = { { 0 } };
+ 
++PEPROCESS PsInitialSystemProcess = NULL;
++
+ #define MAX_SERVICE_NAME 260
+ 
+ static TP_POOL *dpc_call_tp;
+@@ -67,9 +87,21 @@
+ static DWORD client_tid;
+ 
+ static HANDLE ntoskrnl_heap;
+-
+ static void *ldr_notify_cookie;
+ 
++DECLARE_CRITICAL_SECTION(process_notify_cs);
++
++static void *create_process_notify_routines[8];
++static void *create_process_notify_routines_ex[8];
++static unsigned int create_process_notify_routine_count;
++static unsigned int create_process_notify_routine_count_ex;
++static void *create_thread_notify_routines[8];
++static unsigned int create_thread_notify_routine_count;
++
++static HANDLE announced_pids[64];
++static unsigned int announced_pid_count;
++static unsigned int announced_pid_index;
++
+ static PLOAD_IMAGE_NOTIFY_ROUTINE load_image_notify_routines[8];
+ static unsigned int load_image_notify_routine_count;
+ 
+@@ -543,33 +575,233 @@
+     return status;
+ }
+ 
++static void announce_process_by_pid( HANDLE pid, int depth )
++{
++    PROCESS_BASIC_INFORMATION pbi;
++    RTL_USER_PROCESS_PARAMETERS params;
++    THREAD_BASIC_INFORMATION tbi;
++    PS_CREATE_NOTIFY_INFO info;
++    void *legacy_callbacks[8], *ex_callbacks[8], *thread_callbacks[8];
++    unsigned int legacy_count, ex_count, thread_count, i;
++    UNICODE_STRING *image = NULL, *command_line = NULL;
++    PEPROCESS process;
++    PEB peb;
++    HANDLE process_handle, thread_handle = NULL, next_thread;
++    ULONG image_len;
++
++    EnterCriticalSection( &process_notify_cs );
++    legacy_count = create_process_notify_routine_count;
++    ex_count = create_process_notify_routine_count_ex;
++    thread_count = create_thread_notify_routine_count;
++    if (!legacy_count && !ex_count && !thread_count)
++    {
++        LeaveCriticalSection( &process_notify_cs );
++        return;
++    }
++
++    if (announced_pid_count)
++    {
++        for (i = 0; i < announced_pid_count; i++)
++            if (announced_pids[i] == pid)
++            {
++                LeaveCriticalSection( &process_notify_cs );
++                return;
++            }
++    }
++    announced_pids[announced_pid_index] = pid;
++    announced_pid_index = (announced_pid_index + 1) & 63;
++    if (announced_pid_count < 64) announced_pid_count++;
++
++    memcpy( legacy_callbacks, create_process_notify_routines, sizeof(legacy_callbacks) );
++    memcpy( ex_callbacks, create_process_notify_routines_ex, sizeof(ex_callbacks) );
++    memcpy( thread_callbacks, create_thread_notify_routines, sizeof(thread_callbacks) );
++    LeaveCriticalSection( &process_notify_cs );
++
++    if (!(process_handle = OpenProcess( PROCESS_QUERY_INFORMATION | PROCESS_VM_READ, FALSE,
++                                        (DWORD)(ULONG_PTR)pid )))
++        return;
++
++    if (NtQueryInformationProcess( process_handle, ProcessBasicInformation, &pbi, sizeof(pbi), NULL ) ||
++        kernel_object_from_handle( process_handle, PsProcessType, (void **)&process ))
++    {
++        NtClose( process_handle );
++        return;
++    }
++
++    if (depth != 3 && pbi.InheritedFromUniqueProcessId)
++        announce_process_by_pid( (HANDLE)pbi.InheritedFromUniqueProcessId, depth + 1 );
++
++    if (NtQueryInformationProcess( process_handle, ProcessImageFileNameWin32, NULL, 0, &image_len ) ==
++        STATUS_INFO_LENGTH_MISMATCH)
++    {
++        if ((image = malloc( image_len )) &&
++            NtQueryInformationProcess( process_handle, ProcessImageFileNameWin32, image, image_len, NULL ))
++        {
++            free( image );
++            image = NULL;
++        }
++    }
++
++    if (pbi.PebBaseAddress &&
++        !NtReadVirtualMemory( process_handle, pbi.PebBaseAddress, &peb, sizeof(peb), NULL ) &&
++        peb.ProcessParameters &&
++        !NtReadVirtualMemory( process_handle, peb.ProcessParameters, &params, sizeof(params), NULL ))
++    {
++        if (!(command_line = malloc( sizeof(*command_line) + params.CommandLine.Length + sizeof(WCHAR) )))
++            command_line = NULL;
++        else
++        {
++            command_line->Buffer = (WCHAR *)(command_line + 1);
++            command_line->Length = params.CommandLine.Length;
++            command_line->MaximumLength = params.CommandLine.Length + sizeof(WCHAR);
++            if (params.CommandLine.Length &&
++                NtReadVirtualMemory( process_handle, params.CommandLine.Buffer,
++                                     command_line->Buffer, params.CommandLine.Length, NULL ))
++            {
++                free( command_line );
++                command_line = NULL;
++            }
++            else
++                command_line->Buffer[command_line->Length / sizeof(WCHAR)] = 0;
++        }
++    }
++
++    NtClose( process_handle );
++
++    memset( &info, 0, sizeof(info) );
++    info.Size = sizeof(info);
++    info.Flags = 1;  /* FileOpenNameAvailable */
++    info.ParentProcessId = (HANDLE)pbi.InheritedFromUniqueProcessId;
++    info.CreatingThreadId.UniqueProcess = (HANDLE)pbi.InheritedFromUniqueProcessId;
++    info.ImageFileName = image;
++    info.CommandLine = command_line;
++    info.CreationStatus = STATUS_SUCCESS;
++
++    TRACE( "announcing process %p (parent %p) image %s\n", pid, info.ParentProcessId,
++           image ? debugstr_us(image) : "<none>" );
++
++    for (i = 0; i < ex_count; i++)
++    {
++        PCREATE_PROCESS_NOTIFY_ROUTINE_EX routine = (PCREATE_PROCESS_NOTIFY_ROUTINE_EX)ex_callbacks[i];
++
++        TRACE( "calling process notify %p\n", routine );
++        __TRY
++        {
++            routine( process, pid, &info );
++        }
++        __EXCEPT_PAGE_FAULT
++        {
++            WARN( "process notify %p faulted\n", routine );
++        }
++        __ENDTRY
++        TRACE( "process notify %p returned, CreationStatus %#lx\n", routine, info.CreationStatus );
++    }
++
++    for (i = 0; i < legacy_count; i++)
++    {
++        PCREATE_PROCESS_NOTIFY_ROUTINE routine = (PCREATE_PROCESS_NOTIFY_ROUTINE)legacy_callbacks[i];
++
++        TRACE( "calling process notify %p\n", routine );
++        __TRY
++        {
++            routine( info.ParentProcessId, pid, TRUE );
++        }
++        __EXCEPT_PAGE_FAULT
++        {
++            WARN( "process notify %p faulted\n", routine );
++        }
++        __ENDTRY
++    }
++
++    free( image );
++    free( command_line );
++
++    if (!thread_count) return;
++    if (!(process_handle = OpenProcess( PROCESS_QUERY_INFORMATION, FALSE, (DWORD)(ULONG_PTR)pid ))) return;
++
++    while (!NtGetNextThread( process_handle, thread_handle, THREAD_QUERY_LIMITED_INFORMATION,
++                             0, 0, &next_thread ))
++    {
++        if (thread_handle) NtClose( thread_handle );
++        thread_handle = next_thread;
++        if (!NtQueryInformationThread( thread_handle, ThreadBasicInformation, &tbi, sizeof(tbi), NULL ))
++        {
++            for (i = 0; i < thread_count; i++)
++            {
++                PCREATE_THREAD_NOTIFY_ROUTINE routine = (PCREATE_THREAD_NOTIFY_ROUTINE)thread_callbacks[i];
++
++                __TRY
++                {
++                    routine( pid, tbi.ClientId.UniqueThread, TRUE );
++                }
++                __EXCEPT_PAGE_FAULT
++                {
++                    WARN( "thread notify %p faulted\n", routine );
++                }
++                __ENDTRY
++            }
++        }
++    }
++
++    if (thread_handle) NtClose( thread_handle );
++    NtClose( process_handle );
++}
++
+ /* process a create request for a given file */
+ static NTSTATUS dispatch_create( struct dispatch_context *context )
+ {
+     IRP *irp;
+     IO_STACK_LOCATION *irpsp;
++    IO_SECURITY_CONTEXT *security_context;
++    ACCESS_STATE *access_state;
+     FILE_OBJECT *file;
+     DEVICE_OBJECT *device = wine_server_get_ptr( context->params.create.device );
+     HANDLE handle = wine_server_ptr_handle( context->params.create.file );
++    ULONG access, sharing, options;
+ 
+-    if (!(file = alloc_kernel_object( IoFileObjectType, handle, sizeof(*file), 0 )))
++    if (!(file = alloc_kernel_object( IoFileObjectType, handle,
++                                      sizeof(*file) + sizeof(*security_context) + sizeof(*access_state), 0 )))
+         return STATUS_NO_MEMORY;
+ 
++    security_context = (IO_SECURITY_CONTEXT *)(file + 1);
++    access_state = (ACCESS_STATE *)(security_context + 1);
++
+     TRACE( "device %p -> file %p\n", device, file );
+ 
++    announce_process_by_pid( (HANDLE)PsGetCurrentThread()->kthread.id.UniqueProcess, 0 );
++
+     file->Type = 5;  /* MSDN */
+     file->Size = sizeof(*file);
+     file->DeviceObject = device;
++    access = context->params.create.access;
++    sharing = context->params.create.sharing;
++    file->Flags = FO_GENERATE_AUDIT_ON_CLOSE;
++    file->ReadAccess = !!(access & (FILE_READ_DATA | FILE_EXECUTE));
++    file->WriteAccess = !!(access & (FILE_WRITE_DATA | FILE_APPEND_DATA));
++    file->DeleteAccess = !!(access & DELETE);
++    file->SharedRead = !!(sharing & FILE_SHARE_READ);
++    file->SharedWrite = !!(sharing & FILE_SHARE_WRITE);
++    file->SharedDelete = !!(sharing & FILE_SHARE_DELETE);
++    if (context->params.create.options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT))
++        file->Flags |= FO_SYNCHRONOUS_IO;
+ 
+     device = IoGetAttachedDevice( device );
+ 
+     if (!(irp = IoAllocateIrp( device->StackSize, FALSE ))) return STATUS_NO_MEMORY;
+ 
+     irpsp = IoGetNextIrpStackLocation( irp );
++    access_state->RemainingDesiredAccess = context->params.create.access;
++    access_state->OriginalDesiredAccess = context->params.create.access;
++    security_context->AccessState = access_state;
++    security_context->DesiredAccess = context->params.create.access;
++    security_context->FullCreateOptions = context->params.create.options;
++    options = (context->params.create.options & FILE_VALID_OPTION_FLAGS) | FO_REMOTE_ORIGIN;
++
+     irpsp->MajorFunction = IRP_MJ_CREATE;
+     irpsp->FileObject = file;
+-    irpsp->Parameters.Create.SecurityContext = NULL;  /* FIXME */
+-    irpsp->Parameters.Create.Options = context->params.create.options;
++    irpsp->Parameters.Create.SecurityContext = security_context;
++    irpsp->Parameters.Create.Options = options;
++    security_context->FullCreateOptions = options;
+     irpsp->Parameters.Create.ShareAccess = context->params.create.sharing;
+     irpsp->Parameters.Create.FileAttributes = 0;
+     irpsp->Parameters.Create.EaLength = 0;
+@@ -917,8 +1149,6 @@
+     CloseServiceHandle( (void *)service_handle );
+ }
+ 
+-PEPROCESS PsInitialSystemProcess = NULL;
+-
+ /***********************************************************************
+  *           wine_ntoskrnl_main_loop   (Not a Windows API)
+  */
+@@ -2074,6 +2304,23 @@
+ }
+ 
+ /***********************************************************************
++ *           IoRegisterBootDriverCallback   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI IoRegisterBootDriverCallback( void *callback, void *context )
++{
++    FIXME( "stub: %p %p\n", callback, context );
++    return STATUS_SUCCESS;
++}
++
++/***********************************************************************
++ *           IoUnregisterBootDriverCallback   (NTOSKRNL.EXE.@)
++ */
++void WINAPI IoUnregisterBootDriverCallback( void *callback )
++{
++    FIXME( "stub: %p\n", callback );
++}
++
++/***********************************************************************
+  *           IoRegisterBootDriverReinitialization   (NTOSKRNL.EXE.@)
+  */
+ void WINAPI IoRegisterBootDriverReinitialization(DRIVER_OBJECT *driver, PDRIVER_REINITIALIZE proc, void *ctx)
+@@ -3032,6 +3279,52 @@
+             ? 0 : thread->user_affinity;
+ }
+ 
++/***********************************************************************
++ *           KeSetSystemGroupAffinityThread   (NTOSKRNL.EXE.@)
++ */
++void WINAPI KeSetSystemGroupAffinityThread( GROUP_AFFINITY *Affinity, GROUP_AFFINITY *PreviousAffinity )
++{
++    GROUP_AFFINITY old, new = {0};
++    DWORD_PTR system_affinity = 0;
++    NTSTATUS status;
++
++    GetProcessAffinityMask( GetCurrentProcess(), NULL, &system_affinity );
++    TRACE( "affinity %p, previous_affinity %p.\n", Affinity, PreviousAffinity );
++    if (!Affinity) return;
++
++    __TRY
++    {
++        new.Mask = system_affinity & Affinity->Mask;
++        new.Group = Affinity->Group;
++    }
++    __EXCEPT_PAGE_FAULT
++    {
++        return;
++    }
++    __ENDTRY
++
++    if (NtQueryInformationThread( GetCurrentThread(), ThreadGroupInformation, &old, sizeof(old), NULL ))
++        memset( &old, 0, sizeof(old) );
++
++    if (PreviousAffinity)
++    {
++        __TRY
++        {
++            *PreviousAffinity = old;
++        }
++        __EXCEPT_PAGE_FAULT
++        {
++            WARN( "could not write previous_affinity %p.\n", PreviousAffinity );
++            return;
++        }
++        __ENDTRY
++    }
++
++    status = NtSetInformationThread( GetCurrentThread(), ThreadGroupInformation, &new, sizeof(new) );
++    if (status)
++        WARN( "could not set group affinity (mask %#Ix group %u): %#lx.\n",
++              new.Mask, new.Group, status );
++}
+ 
+ /***********************************************************************
+  *           KeRevertToUserAffinityThread   (NTOSKRNL.EXE.@)
+@@ -3060,6 +3353,36 @@
+ }
+ 
+ /***********************************************************************
++ *           KeRevertToUserGroupAffinityThread   (NTOSKRNL.EXE.@)
++ */
++void WINAPI KeRevertToUserGroupAffinityThread( GROUP_AFFINITY *PreviousAffinity )
++{
++    GROUP_AFFINITY new = {0};
++    DWORD_PTR system_affinity = 0;
++    NTSTATUS status;
++
++    GetProcessAffinityMask( GetCurrentProcess(), NULL, &system_affinity );
++    TRACE( "previous_affinity %p.\n", PreviousAffinity );
++    if (!PreviousAffinity) return;
++
++    __TRY
++    {
++        new.Mask = system_affinity & PreviousAffinity->Mask;
++        new.Group = PreviousAffinity->Group;
++    }
++    __EXCEPT_PAGE_FAULT
++    {
++        return;
++    }
++    __ENDTRY
++
++    status = NtSetInformationThread( GetCurrentThread(), ThreadGroupInformation, &new, sizeof(new) );
++    if (status)
++        WARN( "could not restore group affinity (mask %#Ix group %u): %#lx.\n",
++              new.Mask, new.Group, status );
++}
++
++/***********************************************************************
+  *           KeRegisterBugCheckCallback   (NTOSKRNL.EXE.@)
+  */
+ BOOLEAN WINAPI KeRegisterBugCheckCallback(void *record, void *routine,
+@@ -3649,46 +3972,128 @@
+ }
+ 
+ 
++static BOOL update_notify_routine( void **array, unsigned int *count, void *routine, BOOLEAN remove )
++{
++    unsigned int i;
++    BOOL ret = FALSE;
++
++    EnterCriticalSection( &process_notify_cs );
++    for (i = 0; i < *count; i++)
++        if (array[i] == routine) break;
++
++    if (remove)
++    {
++        if (i < *count)
++        {
++            memmove( &array[i], &array[i + 1], (*count - i - 1) * sizeof(*array) );
++            (*count)--;
++            array[*count] = NULL;
++            ret = TRUE;
++        }
++    }
++    else if (i < *count)
++        ret = TRUE;
++    else if (*count < 8)
++    {
++        array[(*count)++] = routine;
++        ret = TRUE;
++    }
++    LeaveCriticalSection( &process_notify_cs );
++    return ret;
++}
++
+ /***********************************************************************
+  *           PsSetCreateProcessNotifyRoutine   (NTOSKRNL.EXE.@)
+  */
+ NTSTATUS WINAPI PsSetCreateProcessNotifyRoutine( PCREATE_PROCESS_NOTIFY_ROUTINE callback, BOOLEAN remove )
+ {
+-    FIXME( "stub: %p %d\n", callback, remove );
++    TRACE( "%p %d\n", callback, remove );
++    if (!callback || !update_notify_routine( (void **)create_process_notify_routines,
++                                             &create_process_notify_routine_count, (void *)callback, remove ))
++        return remove ? STATUS_PROCEDURE_NOT_FOUND : STATUS_INSUFFICIENT_RESOURCES;
+     return STATUS_SUCCESS;
+ }
+ 
+-
+ /***********************************************************************
+  *           PsSetCreateProcessNotifyRoutineEx   (NTOSKRNL.EXE.@)
+  */
+ NTSTATUS WINAPI PsSetCreateProcessNotifyRoutineEx( PCREATE_PROCESS_NOTIFY_ROUTINE_EX callback, BOOLEAN remove )
+ {
+-    FIXME( "stub: %p %d\n", callback, remove );
++    TRACE( "%p %d\n", callback, remove );
++    if (!callback || !update_notify_routine( (void **)create_process_notify_routines_ex,
++                                             &create_process_notify_routine_count_ex, (void *)callback, remove ))
++        return remove ? STATUS_PROCEDURE_NOT_FOUND : STATUS_INSUFFICIENT_RESOURCES;
+     return STATUS_SUCCESS;
+ }
+ 
++/***********************************************************************
++ *           PsSetCreateProcessNotifyRoutineEx2   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI PsSetCreateProcessNotifyRoutineEx2( ULONG notify_type,
++                                                    PCREATE_PROCESS_NOTIFY_ROUTINE_EX callback, BOOLEAN remove )
++{
++    TRACE( "%lu %p %d\n", notify_type, callback, remove );
++    if (notify_type) return STATUS_INVALID_PARAMETER;
++    return PsSetCreateProcessNotifyRoutineEx( callback, remove );
++}
+ 
+ /***********************************************************************
+  *           PsSetCreateThreadNotifyRoutine   (NTOSKRNL.EXE.@)
+  */
+-NTSTATUS WINAPI PsSetCreateThreadNotifyRoutine( PCREATE_THREAD_NOTIFY_ROUTINE NotifyRoutine )
++NTSTATUS WINAPI PsSetCreateThreadNotifyRoutine( PCREATE_THREAD_NOTIFY_ROUTINE routine )
+ {
+-    FIXME( "stub: %p\n", NotifyRoutine );
+-    return STATUS_SUCCESS;
++    void **array = (void **)create_thread_notify_routines;
++    unsigned int i;
++
++    TRACE( "%p\n", routine );
++    if (!routine) return STATUS_INVALID_PARAMETER;
++
++    EnterCriticalSection( &process_notify_cs );
++    for (i = 0; i < create_thread_notify_routine_count; i++)
++        if (array[i] == (void *)routine) break;
++
++    if (i < create_thread_notify_routine_count)
++    {
++        LeaveCriticalSection( &process_notify_cs );
++        return STATUS_SUCCESS;
++    }
++    else if (create_thread_notify_routine_count < 8)
++    {
++        array[create_thread_notify_routine_count++] = (void *)routine;
++        LeaveCriticalSection( &process_notify_cs );
++        return STATUS_SUCCESS;
++    }
++    else
++    {
++        LeaveCriticalSection( &process_notify_cs );
++        return STATUS_INSUFFICIENT_RESOURCES;
++    }
+ }
+ 
++/***********************************************************************
++ *           PsSetCreateThreadNotifyRoutineEx   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI PsSetCreateThreadNotifyRoutineEx( ULONG notify_type, PCREATE_THREAD_NOTIFY_ROUTINE routine )
++{
++    TRACE( "%lu %p\n", notify_type, routine );
++    if (notify_type > 1) return STATUS_INVALID_PARAMETER;
++    if (!notify_type)
++        FIXME( "PsCreateThreadNotifyNonSystem routine %p is not called on the new thread\n", routine );
++    return PsSetCreateThreadNotifyRoutine( routine );
++}
+ 
+ /***********************************************************************
+  *           PsRemoveCreateThreadNotifyRoutine  (NTOSKRNL.EXE.@)
+  */
+-NTSTATUS WINAPI PsRemoveCreateThreadNotifyRoutine( PCREATE_THREAD_NOTIFY_ROUTINE NotifyRoutine )
++NTSTATUS WINAPI PsRemoveCreateThreadNotifyRoutine( PCREATE_THREAD_NOTIFY_ROUTINE routine )
+ {
+-    FIXME( "stub: %p\n", NotifyRoutine );
+-    return STATUS_SUCCESS;
++    TRACE( "%p\n", routine );
++    return routine && update_notify_routine( (void **)create_thread_notify_routines,
++                                             &create_thread_notify_routine_count,
++                                             (void *)routine, TRUE ) ?
++           STATUS_SUCCESS : STATUS_PROCEDURE_NOT_FOUND;
+ }
+ 
+-
+ /***********************************************************************
+  *           PsRemoveLoadImageNotifyRoutine  (NTOSKRNL.EXE.@)
+  */
+@@ -3908,6 +4313,71 @@
+ }
+ 
+ /***********************************************************************
++ *          KeGetProcessorIndexFromNumber   (NTOSKRNL.EXE.@)
++ */
++ULONG WINAPI KeGetProcessorIndexFromNumber( const PROCESSOR_NUMBER *number )
++{
++    USHORT group_count = GetActiveProcessorGroupCount();
++    USHORT group, i;
++    UCHAR num;
++    ULONG index = 0;
++
++    TRACE( "(%p)\n", number );
++    if (!number) return ~0u;
++
++    __TRY
++    {
++        group = number->Group;
++        num = number->Number;
++    }
++    __EXCEPT_PAGE_FAULT
++    {
++        return ~0u;
++    }
++    __ENDTRY
++
++    if (group >= group_count) return ~0u;
++    for (i = 0; i < group; i++) index += GetActiveProcessorCount( i );
++    if (num >= GetActiveProcessorCount( group )) return ~0u;
++    return index + num;
++}
++
++/***********************************************************************
++ *          KeGetProcessorNumberFromIndex   (NTOSKRNL.EXE.@)
++ */
++NTSTATUS WINAPI KeGetProcessorNumberFromIndex( ULONG index, PROCESSOR_NUMBER *number )
++{
++    USHORT group_count = GetActiveProcessorGroupCount();
++    USHORT group;
++
++    TRACE( "(%lu, %p)\n", index, number );
++    if (!number || !group_count) return STATUS_INVALID_PARAMETER;
++
++    for (group = 0; group < group_count; group++)
++    {
++        ULONG count = GetActiveProcessorCount( group );
++
++        if (index < count)
++        {
++            __TRY
++            {
++                number->Group = group;
++                number->Number = (UCHAR)index;
++                number->Reserved = 0;
++            }
++            __EXCEPT_PAGE_FAULT
++            {
++                return STATUS_ACCESS_VIOLATION;
++            }
++            __ENDTRY
++            return STATUS_SUCCESS;
++        }
++        index -= count;
++    }
++    return STATUS_INVALID_PARAMETER;
++}
++
++/***********************************************************************
+  *          KeQueryGroupAffinity   (NTOSKRNL.EXE.@)
+  */
+ KAFFINITY WINAPI KeQueryGroupAffinity(USHORT group_number)
+@@ -4339,6 +4809,100 @@
+     return ldr;
+ }
+ 
++LIST_ENTRY PsLoadedModuleList = { &PsLoadedModuleList, &PsLoadedModuleList };
++DECLARE_CRITICAL_SECTION(kldr_cs);
++
++static LDR_DATA_TABLE_ENTRY *add_loaded_module( HMODULE module, const UNICODE_STRING *full_name,
++                                                const UNICODE_STRING *base_name )
++{
++    LDR_DATA_TABLE_ENTRY *entry;
++    LIST_ENTRY *cur;
++    IMAGE_NT_HEADERS *nt;
++    WCHAR *ptr;
++    USHORT full_len = 0, base_len = 0;
++
++    if (!module || !ntoskrnl_heap) return NULL;
++    if (!(nt = RtlImageNtHeader( module ))) return NULL;
++
++    EnterCriticalSection( &kldr_cs );
++    for (cur = PsLoadedModuleList.Flink; cur != &PsLoadedModuleList; cur = cur->Flink)
++    {
++        entry = CONTAINING_RECORD( cur, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks );
++        if (entry->DllBase == module)
++        {
++            LeaveCriticalSection( &kldr_cs );
++            return entry;
++        }
++    }
++    LeaveCriticalSection( &kldr_cs );
++
++    if (!full_name || !base_name)
++    {
++        LDR_DATA_TABLE_ENTRY *ldr = find_ldr_module( module );
++        if (ldr)
++        {
++            if (!full_name) full_name = &ldr->FullDllName;
++            if (!base_name) base_name = &ldr->BaseDllName;
++        }
++    }
++    if (full_name && full_name->Buffer) full_len = full_name->Length & ~1;
++    if (base_name && base_name->Buffer) base_len = base_name->Length & ~1;
++
++    EnterCriticalSection( &kldr_cs );
++    for (cur = PsLoadedModuleList.Flink; cur != &PsLoadedModuleList; cur = cur->Flink)
++    {
++        entry = CONTAINING_RECORD( cur, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks );
++        if (entry->DllBase == module)
++        {
++            LeaveCriticalSection( &kldr_cs );
++            return entry;
++        }
++    }
++
++    if (!(entry = HeapAlloc( ntoskrnl_heap, HEAP_ZERO_MEMORY,
++                             sizeof(*entry) + full_len + base_len + 2 * sizeof(WCHAR) )))
++    {
++        LeaveCriticalSection( &kldr_cs );
++        return NULL;
++    }
++
++    entry->DllBase = module;
++    entry->EntryPoint = nt->OptionalHeader.AddressOfEntryPoint ?
++        (char *)module + nt->OptionalHeader.AddressOfEntryPoint : NULL;
++    entry->SizeOfImage = nt->OptionalHeader.SizeOfImage;
++    entry->TimeDateStamp = nt->FileHeader.TimeDateStamp;
++    entry->OriginalBase = nt->OptionalHeader.ImageBase;
++    entry->Flags = LDR_IMAGE_IS_DLL | LDR_PROCESS_ATTACHED;
++    entry->LoadCount = 1;
++
++    ptr = (WCHAR *)(entry + 1);
++    if (full_len)
++    {
++        entry->FullDllName.Buffer = ptr;
++        entry->FullDllName.Length = full_len;
++        entry->FullDllName.MaximumLength = full_len + sizeof(WCHAR);
++        memcpy( entry->FullDllName.Buffer, full_name->Buffer, full_len );
++        entry->FullDllName.Buffer[full_len / sizeof(WCHAR)] = 0;
++        ptr = entry->FullDllName.Buffer + full_len / sizeof(WCHAR) + 1;
++    }
++    if (base_len)
++    {
++        entry->BaseDllName.Buffer = ptr;
++        entry->BaseDllName.Length = base_len;
++        entry->BaseDllName.MaximumLength = base_len + sizeof(WCHAR);
++        memcpy( entry->BaseDllName.Buffer, base_name->Buffer, base_len );
++        entry->BaseDllName.Buffer[base_len / sizeof(WCHAR)] = 0;
++    }
++
++    entry->InLoadOrderLinks.Flink = &PsLoadedModuleList;
++    entry->InLoadOrderLinks.Blink = PsLoadedModuleList.Blink;
++    PsLoadedModuleList.Blink->Flink = &entry->InLoadOrderLinks;
++    PsLoadedModuleList.Blink = &entry->InLoadOrderLinks;
++
++    LeaveCriticalSection( &kldr_cs );
++    return entry;
++}
++
+ /* convert PE image VirtualAddress to Real Address */
+ static inline void *get_rva( HMODULE module, DWORD va )
+ {
+@@ -4351,14 +4915,53 @@
+     IMAGE_BASE_RELOCATION *rel, *end;
+     SYSTEM_BASIC_INFORMATION info;
+     IMAGE_NT_HEADERS *nt;
++    LDR_DATA_TABLE_ENTRY *entry;
++    LIST_ENTRY *cur;
++    const UNICODE_STRING *base_name;
++    USHORT len;
+     INT_PTR delta;
+     char *base;
+     HMODULE module;
+ 
++    if (reason == LDR_DLL_NOTIFICATION_REASON_UNLOADED)
++    {
++        module = data->Unloaded.DllBase;
++
++        EnterCriticalSection( &kldr_cs );
++        for (cur = PsLoadedModuleList.Flink; cur != &PsLoadedModuleList; cur = cur->Flink)
++        {
++            entry = CONTAINING_RECORD( cur, LDR_DATA_TABLE_ENTRY, InLoadOrderLinks );
++            if (entry->DllBase == module)
++            {
++                RemoveEntryList( cur );
++                HeapFree( ntoskrnl_heap, 0, entry );
++                break;
++            }
++        }
++        LeaveCriticalSection( &kldr_cs );
++        return;
++    }
++
+     if (reason != LDR_DLL_NOTIFICATION_REASON_LOADED) return;
+     TRACE( "loading %s\n", debugstr_us(data->Loaded.BaseDllName));
+ 
+     module = data->Loaded.DllBase;
++    base_name = data->Loaded.BaseDllName;
++    if ((nt = RtlImageNtHeader( module )) != NULL)
++    {
++        if (nt->OptionalHeader.Subsystem == IMAGE_SUBSYSTEM_NATIVE)
++            add_loaded_module( module, data->Loaded.FullDllName, data->Loaded.BaseDllName );
++        else if (base_name && base_name->Buffer)
++        {
++            len = base_name->Length / sizeof(WCHAR);
++            if (len > 3 &&
++                (!wcsnicmp( base_name->Buffer + len - 4, L".sys", 4 ) ||
++                 (len == 7 && !wcsnicmp( base_name->Buffer, L"hal.dll", 7 )) ||
++                 (len == 6 && !wcsnicmp( base_name->Buffer, L"ci.dll", 6 ))))
++                add_loaded_module( module, data->Loaded.FullDllName, data->Loaded.BaseDllName );
++        }
++    }
++
+     nt = RtlImageNtHeader( module );
+     base = (char *)nt->OptionalHeader.ImageBase;
+     if (!(delta = (char *)module - base)) return;
+@@ -4542,6 +5145,7 @@
+ {
+     unsigned int i;
+     NTSTATUS status;
++    LDR_DATA_TABLE_ENTRY *entry;
+     const IMAGE_NT_HEADERS *nt;
+     const WCHAR *driver_name;
+     HMODULE module;
+@@ -4554,7 +5158,10 @@
+     if (!module)
+         return STATUS_DLL_INIT_FAILED;
+ 
+-    driver_object->DriverSection = find_ldr_module( module );
++    if ((entry = add_loaded_module( module, NULL, NULL )))
++        driver_object->DriverSection = entry;
++    else if (!(driver_object->DriverSection = find_ldr_module( module )))
++        return STATUS_DLL_INIT_FAILED;
+     driver_object->DriverStart = ((LDR_DATA_TABLE_ENTRY *)driver_object->DriverSection)->DllBase;
+     driver_object->DriverSize = ((LDR_DATA_TABLE_ENTRY *)driver_object->DriverSection)->SizeOfImage;
+ 
+@@ -4870,13 +5477,36 @@
+ /*********************************************************************
+  *           MmCopyMemory    (NTOSKRNL.@)
+  */
+-NTSTATUS WINAPI MmCopyMemory(void *target, MM_COPY_ADDRESS source, SIZE_T size, ULONG flags, SIZE_T *copied)
++NTSTATUS WINAPI MmCopyMemory( void *target, MM_COPY_ADDRESS source, SIZE_T size,
++                              ULONG flags, SIZE_T *bytes_copied )
+ {
+-    FIXME("target %p, source %s, size %Iu, flags %#lx, copied %p stub.\n",
+-            target, wine_dbgstr_longlong(source.PhysicalAddress.QuadPart), size, flags, copied);
++    TRACE( "target %p, source %I64x, size %Iu, flags %#lx, bytes_copied %p.\n",
++           target, source.PhysicalAddress.QuadPart, size, flags, bytes_copied );
+ 
+-    *copied = 0;
+-    return STATUS_NOT_IMPLEMENTED;
++    if (bytes_copied) *bytes_copied = 0;
++    if (!target || !size) return STATUS_INVALID_PARAMETER;
++
++    if (flags & MM_COPY_MEMORY_VIRTUAL)
++    {
++        __TRY
++        {
++            memcpy( target, source.VirtualAddress, size );
++        }
++        __EXCEPT_PAGE_FAULT
++        {
++            return STATUS_ACCESS_VIOLATION;
++        }
++        __ENDTRY
++
++        if (bytes_copied) *bytes_copied = size;
++        return STATUS_SUCCESS;
++    }
++    else
++    {
++        FIXME( "physical copy not supported (source %I64x, size %Iu, flags %#lx).\n",
++               source.PhysicalAddress.QuadPart, size, flags );
++        return STATUS_NOT_IMPLEMENTED;
++    }
+ }
+ 
+ /*********************************************************************
+@@ -5277,6 +5907,11 @@
+     return TRUE;
+ }
+ 
++static const UNICODE_STRING ntoskrnl_full_name = RTL_CONSTANT_STRING( L"\\SystemRoot\\system32\\ntoskrnl.exe" );
++static const UNICODE_STRING ntoskrnl_base_name = RTL_CONSTANT_STRING( L"ntoskrnl.exe" );
++static const UNICODE_STRING hal_full_name = RTL_CONSTANT_STRING( L"\\SystemRoot\\system32\\hal.dll" );
++static const UNICODE_STRING hal_base_name = RTL_CONSTANT_STRING( L"hal.dll" );
++
+ /*****************************************************
+  *           DllMain
+  */
+@@ -5284,6 +5919,7 @@
+ {
+     static void *handler;
+     LARGE_INTEGER count;
++    HMODULE module;
+ 
+     switch(reason)
+     {
+@@ -5296,6 +5932,10 @@
+         NtBuildNumber = NtCurrentTeb()->Peb->OSBuildNumber;
+         ntoskrnl_heap = HeapCreate( HEAP_CREATE_ENABLE_EXECUTE, 0, 0 );
+         dpc_call_tls_index = TlsAlloc();
++        PsLoadedModuleList.Flink = PsLoadedModuleList.Blink = &PsLoadedModuleList;
++        add_loaded_module( inst, &ntoskrnl_full_name, &ntoskrnl_base_name );
++        if ((module = GetModuleHandleW( L"hal.dll" )))
++            add_loaded_module( module, &hal_full_name, &hal_base_name );
+         LdrRegisterDllNotification( 0, ldr_notify_callback, NULL, &ldr_notify_cookie );
+         break;
+     case DLL_PROCESS_DETACH:
+@@ -5306,6 +5946,9 @@
+         if (dpc_call_tp)
+             CloseThreadpool(dpc_call_tp);
+ 
++        EnterCriticalSection( &kldr_cs );
++        PsLoadedModuleList.Flink = PsLoadedModuleList.Blink = &PsLoadedModuleList;
++        LeaveCriticalSection( &kldr_cs );
+         HeapDestroy( ntoskrnl_heap );
+         RtlRemoveVectoredExceptionHandler( handler );
+         break;
+--- a/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
++++ b/dlls/ntoskrnl.exe/ntoskrnl.exe.spec
+@@ -453,6 +453,7 @@
+ @ stub IoReadOperationCount
+ @ stub IoReadPartitionTableEx
+ @ stub IoReadTransferCount
++@ stdcall IoRegisterBootDriverCallback(ptr ptr)
+ @ stdcall IoRegisterBootDriverReinitialization(ptr ptr ptr)
+ @ stdcall IoRegisterDeviceInterface(ptr ptr ptr ptr)
+ @ stdcall IoRegisterDriverReinitialization(ptr ptr ptr)
+@@ -498,6 +499,7 @@
+ @ stub IoSynchronousInvalidateDeviceRelations
+ @ stub IoSynchronousPageWrite
+ @ stdcall IoThreadToProcess(ptr)
++@ stdcall IoUnregisterBootDriverCallback(ptr)
+ @ stdcall IoUnregisterFileSystem(ptr)
+ @ stub IoUnregisterFsRegistrationChange
+ @ stdcall IoUnregisterPlugPlayNotification(ptr)
+@@ -570,6 +572,8 @@
+ @ stdcall KeGetCurrentProcessorNumberEx(ptr)
+ @ stdcall KeGetCurrentThread()
+ @ stub KeGetPreviousMode
++@ stdcall KeGetProcessorIndexFromNumber(ptr)
++@ stdcall KeGetProcessorNumberFromIndex(long ptr)
+ @ stub KeGetRecommendedSharedDataAlignment
+ @ stub KeI386AbiosCall
+ @ stub KeI386AllocateGdtSelectors
+@@ -650,6 +654,7 @@
+ @ stub KeRestoreFloatingPointState
+ @ stdcall KeRevertToUserAffinityThread()
+ @ stdcall KeRevertToUserAffinityThreadEx(long)
++@ stdcall KeRevertToUserGroupAffinityThread(ptr)
+ @ stub KeRundownQueue
+ @ stub KeSaveFloatingPointState
+ @ stub KeSaveStateForHibernate
+@@ -666,6 +671,7 @@
+ @ stub KeSetProfileIrql
+ @ stdcall KeSetSystemAffinityThread(long)
+ @ stdcall KeSetSystemAffinityThreadEx(long)
++@ stdcall KeSetSystemGroupAffinityThread(ptr ptr)
+ @ stdcall KeSetTargetProcessorDpc(ptr long)
+ @ stdcall KeSetTargetProcessorDpcEx(ptr ptr)
+ @ stub KeSetTimeIncrement
+@@ -960,6 +966,7 @@
+ @ stub PsIsThreadImpersonating
+ @ stub PsIsThreadTerminating
+ @ stub PsJobType
++@ extern PsLoadedModuleList
+ @ stdcall PsLookupProcessByProcessId(ptr ptr)
+ @ stub PsLookupProcessThreadByCid
+ @ stdcall PsLookupThreadByThreadId(ptr ptr)
+@@ -980,7 +987,9 @@
+ @ stub PsSetContextThread
+ @ stdcall PsSetCreateProcessNotifyRoutine(ptr long)
+ @ stdcall PsSetCreateProcessNotifyRoutineEx(ptr long)
++@ stdcall PsSetCreateProcessNotifyRoutineEx2(long ptr long)
+ @ stdcall PsSetCreateThreadNotifyRoutine(ptr)
++@ stdcall PsSetCreateThreadNotifyRoutineEx(long ptr)
+ @ stub PsSetJobUIRestrictionsClass
+ @ stub PsSetLegoNotifyRoutine
+ @ stdcall PsSetLoadImageNotifyRoutine(ptr)

@@ -1,0 +1,63 @@
+--- a/dlls/ntdll/signal_x86_64.c
++++ b/dlls/ntdll/signal_x86_64.c
+@@ -380,9 +380,15 @@
+                    "call *%rax\n"
+                    "1:\tmov %rsp,%rdx\n\t" /* context */
+                    "lea 0x4f0(%rsp),%rcx\n\t" /* rec */
+-                   "call " __ASM_NAME("dispatch_exception") "\n\t"
++                   ".byte 0x0f,0x1f,0x40,0x00\n\t"
++                   "call " __ASM_NAME("dispatch_exception_stub") "\n\t"
+                    "int3" )
+ 
++/* Dispatcher entry stub kept directly after KiUserExceptionDispatcher. */
++__ASM_GLOBAL_FUNC( dispatch_exception_stub,
++                   ".byte 0x40,0x55,0x56,0x57,0x5f,0x5e,0x5d\n\t"
++                   "jmp " __ASM_NAME("dispatch_exception") )
++
+ 
+ /*******************************************************************
+  *		KiUserApcDispatcher (NTDLL.@)
+--- a/dlls/ntdll/unix/system.c
++++ b/dlls/ntdll/unix/system.c
+@@ -4481,6 +4481,20 @@
+             ret = STATUS_INFO_LENGTH_MISMATCH;
+         break;
+ 
++    case SystemSecureBootInformation:  /* 145 */
++    {
++        BOOLEAN secure_boot[2] = {0};
++
++        len = sizeof(secure_boot);
++        if (size >= len)
++        {
++            if (!info) ret = STATUS_ACCESS_VIOLATION;
++            else memcpy( info, secure_boot, len );
++        }
++        else ret = STATUS_INFO_LENGTH_MISMATCH;
++        break;
++    }
++
+     case SystemKernelDebuggerInformationEx:  /* 149 */
+     {
+         SYSTEM_KERNEL_DEBUGGER_INFORMATION_EX skdi;
+@@ -4509,6 +4523,20 @@
+         else ret = STATUS_INFO_LENGTH_MISMATCH;
+         break;
+ 
++    case SystemIsolatedUserModeInformation:  /* 165 */
++    {
++        ULONG64 isolated_mode[2] = {0};
++
++        len = sizeof(isolated_mode);
++        if (size >= len)
++        {
++            if (!info) ret = STATUS_ACCESS_VIOLATION;
++            else memcpy( info, isolated_mode, len );
++        }
++        else ret = STATUS_INFO_LENGTH_MISMATCH;
++        break;
++    }
++
+     case SystemCpuSetInformation:  /* 175 */
+         return NtQuerySystemInformationEx(class, NULL, 0, info, size, ret_size);
+ 

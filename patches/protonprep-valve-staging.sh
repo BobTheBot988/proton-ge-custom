@@ -1314,6 +1314,11 @@ apply_all_in_dir() {
     echo "WINE: -PENDING- winewayland: don't repeat unchanged pointer constraint requests"
     apply_patch "../patches/wine-hotfixes/pending/winewayland-dont-repeat-unchanged-pointer-constraint-requests.patch"
 
+    # BO7/Kronos patches must come after the existing game/hotfix patches above,
+    # so their hunks use the post-GE context (ntoskrnl, ntdll, win32u, bcrypt).
+    echo "WINE: -BO7 KRONOS- apply BO7/Kronos compatibility patches"
+    apply_all_in_dir "../patches/wine-hotfixes/bo7-kronos/"
+
     echo "WINE: RUN AUTOCONF TOOLS/MAKE_REQUESTS"
     autoreconf -f
     ./tools/make_requests
