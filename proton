@@ -3225,9 +3225,6 @@ class Session:
             g_compatdata.setup_prefix()
 
         if self.is_bo7_kronos_launch():
-            if ("WINE_DISABLE_HARDWARE_SCHEDULING" not in self.env and
-                    "WINE_ENABLE_HARDWARE_SCHEDULING" not in self.env):
-                self.env["WINE_DISABLE_HARDWARE_SCHEDULING"] = "1"
             # Kronos is the xinput9_1_0.dll in the game folder
             if "xinput9_1_0" not in self.env.get("WINEDLLOVERRIDES", "").lower():
                 self.dlloverrides["xinput9_1_0"] = "n,b"

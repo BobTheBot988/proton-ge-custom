@@ -69,17 +69,16 @@ Runtime notes
   - adds the DLL override `xinput9_1_0=n,b`, so the Kronos `XINPUT9_1_0.dll`
     in the game folder is loaded instead of Wine's builtin. It is left alone
     when your `WINEDLLOVERRIDES` already names `xinput9_1_0`;
-  - sets `WINE_DISABLE_HARDWARE_SCHEDULING=1`, unless you already set that
-    variable or `WINE_ENABLE_HARDWARE_SCHEDULING`;
   - creates `C:\bo7-poke.on`, which enables the Randgrid process-table
     workaround;
   - sets `HKCU\Software\Kronos\Launcher\GameDir` from `KRONOS_GAME_DIR`, or
     from a `cod25` folder next to `KronosLauncher.exe`, when the current value
     does not contain that path, e.g. launch option
     `KRONOS_GAME_DIR="/media/games/BO7-Kronos/Kronos Depot Downloader/cod25" %command%`.
-- `WINEHAGS` is no longer read. GE reports hardware scheduling as enabled on
-  the NVIDIA proprietary driver unless `WINE_DISABLE_HARDWARE_SCHEDULING` is
-  set; on other drivers only with `WINE_ENABLE_HARDWARE_SCHEDULING=1`.
+- `WINEHAGS` is no longer read. GE's default applies: hardware scheduling, which
+  DLSS Frame Generation needs, is reported as enabled on the NVIDIA proprietary
+  driver unless `WINE_DISABLE_HARDWARE_SCHEDULING=1` is set; on other drivers
+  only with `WINE_ENABLE_HARDWARE_SCHEDULING=1`.
 - For standalone Wine none of this is automatic; set the override and
   environment yourself and create the marker with
   `touch "$WINEPREFIX/drive_c/bo7-poke.on"`.
