@@ -1,0 +1,19 @@
+--- a/dlls/ntdll/signal_x86_64.c
++++ b/dlls/ntdll/signal_x86_64.c
+@@ -380,9 +380,15 @@
+                    "call *%rax\n"
+                    "1:\tmov %rsp,%rdx\n\t" /* context */
+                    "lea 0x4f0(%rsp),%rcx\n\t" /* rec */
+-                   "call " __ASM_NAME("dispatch_exception") "\n\t"
++                   ".byte 0x0f,0x1f,0x40,0x00\n\t"
++                   "call " __ASM_NAME("dispatch_exception_stub") "\n\t"
+                    "int3" )
+ 
++/* Dispatcher entry stub kept directly after KiUserExceptionDispatcher. */
++__ASM_GLOBAL_FUNC( dispatch_exception_stub,
++                   ".byte 0x40,0x55,0x56,0x57,0x5f,0x5e,0x5d\n\t"
++                   "jmp " __ASM_NAME("dispatch_exception") )
++
+ 
+ /*******************************************************************
+  *		KiUserApcDispatcher (NTDLL.@)

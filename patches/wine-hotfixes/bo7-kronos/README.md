@@ -28,11 +28,12 @@ Patch order
     - Randgrid unload clearing of base/end globals
     - vectored_handler execute-AV-at-NULL workaround returning 1
 
-0003-ntdll-dispatcher-shape-and-sysinfo.patch
+0003-ntdll-dispatcher-shape.patch
     - KiUserExceptionDispatcher call at offset +0x29 with 4-byte NOP padding
       and adjacent 12-byte dispatch_exception_stub (40 55 56 57 5f 5e 5d e9)
-    - NtQuerySystemInformation classes 145 (SystemSecureBootInformation) and
-      165 (SystemIsolatedUserModeInformation), returning zeroed data
+    - Needed: without it the game crashes at startup (0xC0000005).
+    - The former NtQuerySystemInformation 145/165 part was dropped; the game
+      queries both classes but runs without them.
 
 0004 (win32u HAGS override) was dropped; GE's own HAGS handling is used again.
 
