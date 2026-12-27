@@ -42,12 +42,8 @@ Patch order
     - Exports CiFreePolicyInfo @3 (no-op) and CiValidateFileObject @8
       (returns STATUS_SUCCESS), matching the stub imported by Randgrid.sys.
 
-0006-bcrypt-p224.patch
-    - Adds NIST P-224 curve support to Wine 11.0's GnuTLS bcrypt backend:
-      curve name property, generic ECC public/private blob magics and
-      import/export, ECDSA/SHA-224 signature sizing, and P-224 ECDH curve
-      mapping. Curve-specific P-256/P-384/P-521 blobs retain their magic;
-      generic provider blobs now use the Windows generic magic values.
+0006 (bcrypt P-224) was dropped. The game asks for the nistP224 curve once and
+runs without it.
 
 0007 is reserved for another patch and is intentionally absent.
 
@@ -91,6 +87,3 @@ Runtime notes
   Other builds log "unknown Randgrid.sys build" and disable the workarounds.
 - No native bcrypt override is needed. ci.dll builds as a Wine builtin;
   prefixes using a native ci override need the standalone ci stub instead.
-- P-224 ECDSA/key operations depend on GnuTLS SECP224R1/SHA-224 support in
-  the bcrypt backend. ECDH secret derivation still depends on a gcrypt-enabled
-  Wine build, like the other ECC curves in Wine 11.0.
