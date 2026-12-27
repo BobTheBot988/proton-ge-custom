@@ -1,3 +1,65 @@
+Subject: [PATCH] ntoskrnl.exe: Host the Kronos driver for Black Ops 7.
+
+The Kronos launcher loads Randgrid.sys as the service "lumen_randgrid_sat".
+Give that exact build (timestamp 0x67db19ac, SizeOfImage 0x5c2000) the file
+create data, process and thread notifications, MmCopyMemory and workarounds
+that it needs. Every other driver keeps the existing behaviour, also when it
+runs in the same process.
+
+For all drivers, this adds nine new exports, including PsLoadedModuleList,
+which is kept up to date in every driver process.
+---
+--- a/dlls/ntoskrnl.exe/instr.c
++++ b/dlls/ntoskrnl.exe/instr.c
+@@ -476,6 +476,8 @@ LONG CALLBACK vectored_handler( EXCEPTION_POINTERS *ptrs )
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(int);
+ 
++extern char *get_kronos_base(void);
++
+ #define REX_B   1
+ #define REX_X   2
+ #define REX_R   4
+@@ -991,6 +993,11 @@ static BOOL emulate_kernel_return( EXCEPTION_RECORD *record, CONTEXT *context )
+ }
+ 
+ 
++static int randgrid_return_one(void)
++{
++    return 1;
++}
++
+ /***********************************************************************
+  *           vectored_handler
+  *
+@@ -1001,6 +1008,7 @@ LONG CALLBACK vectored_handler( EXCEPTION_POINTERS *ptrs )
+ {
+     EXCEPTION_RECORD *record = ptrs->ExceptionRecord;
+     CONTEXT *context = ptrs->ContextRecord;
++    char *randgrid_base;
+ 
+     if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && emulate_kernel_return( record, context ))
+     {
+@@ -1027,6 +1035,19 @@ LONG CALLBACK vectored_handler( EXCEPTION_POINTERS *ptrs )
+             return EXCEPTION_CONTINUE_EXECUTION;
+         }
+     }
++
++    if (record->ExceptionCode == EXCEPTION_ACCESS_VIOLATION &&
++        record->ExceptionInformation[0] == EXCEPTION_EXECUTE_FAULT &&
++        !context->Rip && (randgrid_base = get_kronos_base()) &&
++        !(context->Rsp & 7) &&
++        context->Rsp >= (ULONG_PTR)NtCurrentTeb()->Tib.StackLimit &&
++        context->Rsp + sizeof(ULONG_PTR) <= (ULONG_PTR)NtCurrentTeb()->Tib.StackBase &&
++        *(ULONG_PTR *)context->Rsp == (ULONG_PTR)randgrid_base + 0x412487)
++    {
++        FIXME( "Randgrid.sys called a NULL function pointer (rcx %Ix), returning 1\n", context->Rcx );
++        context->Rip = (DWORD64)(ULONG_PTR)randgrid_return_one;
++        return EXCEPTION_CONTINUE_EXECUTION;
++    }
+     return EXCEPTION_CONTINUE_SEARCH;
+ }
+ 
 --- a/dlls/ntoskrnl.exe/ntoskrnl.c
 +++ b/dlls/ntoskrnl.exe/ntoskrnl.c
 @@ -26,6 +26,7 @@
@@ -8,13 +70,14 @@
  #include "ntsecapi.h"
  #include "evntprov.h"
  #include "ddk/csq.h"
-@@ -39,8 +40,25 @@
+@@ -39,7 +40,25 @@ BOOLEAN KdDebuggerEnabled = FALSE;
  ULONG InitSafeBootMode = 0;
  USHORT NtBuildNumber = 0;
  
 +extern LIST_ENTRY PsLoadedModuleList;
  extern LONG CALLBACK vectored_handler( EXCEPTION_POINTERS *ptrs );
- 
++char *get_kronos_base(void);
++
 +#ifndef FILE_VALID_OPTION_FLAGS
 +#define FILE_VALID_OPTION_FLAGS 0x00ffffff
 +#endif
@@ -30,11 +93,10 @@
 +#ifndef MM_COPY_MEMORY_VIRTUAL
 +#define MM_COPY_MEMORY_VIRTUAL 0x00000002
 +#endif
-+
+ 
  KSYSTEM_TIME KeTickCount = { 0, 0, 0 };
  
- typedef struct _KSERVICE_TABLE_DESCRIPTOR
-@@ -53,6 +71,8 @@
+@@ -53,6 +72,8 @@ typedef struct _KSERVICE_TABLE_DESCRIPTOR
  
  KSERVICE_TABLE_DESCRIPTOR KeServiceDescriptorTable[4] = { { 0 } };
  
@@ -43,7 +105,7 @@
  #define MAX_SERVICE_NAME 260
  
  static TP_POOL *dpc_call_tp;
-@@ -67,9 +87,21 @@
+@@ -67,9 +88,58 @@ static DWORD request_thread;
  static DWORD client_tid;
  
  static HANDLE ntoskrnl_heap;
@@ -51,6 +113,12 @@
  static void *ldr_notify_cookie;
  
 +DECLARE_CRITICAL_SECTION(process_notify_cs);
++
++#define KRONOS_IMAGE_SIZE 0x5c2000
++
++/* The active image is the flag. Keep the service's driver object for device requests. */
++static void *volatile kronos_base;
++static DRIVER_OBJECT *kronos_driver_object;  /* process_notify_cs */
 +
 +static void *create_process_notify_routines[8];
 +static void *create_process_notify_routines_ex[8];
@@ -63,14 +131,45 @@
 +static unsigned int announced_pid_count;
 +static unsigned int announced_pid_index;
 +
++char *get_kronos_base(void)
++{
++    return ReadPointerAcquire( &kronos_base );
++}
++
++static BOOL is_kronos_address( const void *address )
++{
++    char *base = get_kronos_base();
++    return base && (ULONG_PTR)address - (ULONG_PTR)base < KRONOS_IMAGE_SIZE;
++}
++
++/* Evaluate at the export's entry point, before any internal forwarding. */
++#define is_kronos_caller() is_kronos_address( __builtin_return_address( 0 ) )
++
++static void clear_kronos_driver( DRIVER_OBJECT *driver, HMODULE module )
++{
++    if (!get_kronos_base()) return;
++
++    EnterCriticalSection( &process_notify_cs );
++    if ((driver && driver == kronos_driver_object) || (module && module == (HMODULE)get_kronos_base()))
++    {
++        WritePointerRelease( &kronos_base, NULL );
++        kronos_driver_object = NULL;
++        create_process_notify_routine_count = 0;
++        create_process_notify_routine_count_ex = 0;
++        create_thread_notify_routine_count = 0;
++        announced_pid_count = announced_pid_index = 0;
++    }
++    LeaveCriticalSection( &process_notify_cs );
++}
++
  static PLOAD_IMAGE_NOTIFY_ROUTINE load_image_notify_routines[8];
  static unsigned int load_image_notify_routine_count;
  
-@@ -543,33 +575,233 @@
+@@ -543,6 +613,222 @@ static NTSTATUS dispatch_irp( DEVICE_OBJECT *device, IRP *irp, struct dispatch_c
      return status;
  }
  
-+static void announce_process_by_pid( HANDLE pid, int depth )
++static void announce_process_by_pid( DRIVER_OBJECT *driver, HANDLE pid, int depth )
 +{
 +    PROCESS_BASIC_INFORMATION pbi;
 +    RTL_USER_PROCESS_PARAMETERS params;
@@ -88,7 +187,7 @@
 +    legacy_count = create_process_notify_routine_count;
 +    ex_count = create_process_notify_routine_count_ex;
 +    thread_count = create_thread_notify_routine_count;
-+    if (!legacy_count && !ex_count && !thread_count)
++    if (driver != kronos_driver_object || (!legacy_count && !ex_count && !thread_count))
 +    {
 +        LeaveCriticalSection( &process_notify_cs );
 +        return;
@@ -124,7 +223,7 @@
 +    }
 +
 +    if (depth != 3 && pbi.InheritedFromUniqueProcessId)
-+        announce_process_by_pid( (HANDLE)pbi.InheritedFromUniqueProcessId, depth + 1 );
++        announce_process_by_pid( driver, (HANDLE)pbi.InheritedFromUniqueProcessId, depth + 1 );
 +
 +    if (NtQueryInformationProcess( process_handle, ProcessImageFileNameWin32, NULL, 0, &image_len ) ==
 +        STATUS_INFO_LENGTH_MISMATCH)
@@ -242,68 +341,125 @@
 +    NtClose( process_handle );
 +}
 +
++static BOOL is_kronos_device_stack( DEVICE_OBJECT *device )
++{
++    BOOL kronos = FALSE;
++
++    if (!device || !get_kronos_base()) return FALSE;
++    EnterCriticalSection( &process_notify_cs );
++    if (kronos_driver_object)
++    {
++        /* A create IRP and its file object can be seen by the whole stack. */
++        while (device && device->DriverObject == kronos_driver_object) device = device->AttachedDevice;
++        kronos = !device;
++    }
++    LeaveCriticalSection( &process_notify_cs );
++    return kronos;
++}
++
++static void kronos_create_notify( DRIVER_OBJECT *driver )
++{
++    char *randgrid_base;
++
++    announce_process_by_pid( driver, (HANDLE)PsGetCurrentThread()->kthread.id.UniqueProcess, 0 );
++    if (GetFileAttributesW( L"C:\\bo7-poke.on" ) != INVALID_FILE_ATTRIBUTES)
++    {
++        EnterCriticalSection( &process_notify_cs );
++        if (driver == kronos_driver_object && (randgrid_base = get_kronos_base()))
++        {
++            C_ASSERT( KRONOS_IMAGE_SIZE >= 0x5ae7b8 );
++            __TRY
++            {
++                void **ptr = (void **)(randgrid_base + 0x5ae7b0);
++                if (*ptr)
++                    *(UINT_PTR *)((char *)*ptr + 0xc8) =
++                        (UINT_PTR)PsGetCurrentThread()->kthread.process ^ (UINT_PTR)0xbf20eb4b6101b841ULL;
++            }
++            __EXCEPT_PAGE_FAULT
++            {
++                WARN( "could not write the Randgrid process table\n" );
++            }
++            __ENDTRY
++        }
++        LeaveCriticalSection( &process_notify_cs );
++    }
++}
++
  /* process a create request for a given file */
  static NTSTATUS dispatch_create( struct dispatch_context *context )
  {
-     IRP *irp;
-     IO_STACK_LOCATION *irpsp;
-+    IO_SECURITY_CONTEXT *security_context;
-+    ACCESS_STATE *access_state;
+@@ -551,15 +837,39 @@ static NTSTATUS dispatch_create( struct dispatch_context *context )
      FILE_OBJECT *file;
      DEVICE_OBJECT *device = wine_server_get_ptr( context->params.create.device );
      HANDLE handle = wine_server_ptr_handle( context->params.create.file );
-+    ULONG access, sharing, options;
++    BOOL kronos = is_kronos_device_stack( device );
++    SIZE_T size = sizeof(*file);
  
 -    if (!(file = alloc_kernel_object( IoFileObjectType, handle, sizeof(*file), 0 )))
-+    if (!(file = alloc_kernel_object( IoFileObjectType, handle,
-+                                      sizeof(*file) + sizeof(*security_context) + sizeof(*access_state), 0 )))
++    if (kronos) size += sizeof(IO_SECURITY_CONTEXT) + sizeof(ACCESS_STATE);
++    if (!(file = alloc_kernel_object( IoFileObjectType, handle, size, 0 )))
          return STATUS_NO_MEMORY;
  
-+    security_context = (IO_SECURITY_CONTEXT *)(file + 1);
-+    access_state = (ACCESS_STATE *)(security_context + 1);
-+
      TRACE( "device %p -> file %p\n", device, file );
  
-+    announce_process_by_pid( (HANDLE)PsGetCurrentThread()->kthread.id.UniqueProcess, 0 );
++    if (kronos)
++    {
++        kronos_create_notify( device->DriverObject );
++        kronos = is_kronos_device_stack( device );
++    }
 +
      file->Type = 5;  /* MSDN */
      file->Size = sizeof(*file);
      file->DeviceObject = device;
-+    access = context->params.create.access;
-+    sharing = context->params.create.sharing;
-+    file->Flags = FO_GENERATE_AUDIT_ON_CLOSE;
-+    file->ReadAccess = !!(access & (FILE_READ_DATA | FILE_EXECUTE));
-+    file->WriteAccess = !!(access & (FILE_WRITE_DATA | FILE_APPEND_DATA));
-+    file->DeleteAccess = !!(access & DELETE);
-+    file->SharedRead = !!(sharing & FILE_SHARE_READ);
-+    file->SharedWrite = !!(sharing & FILE_SHARE_WRITE);
-+    file->SharedDelete = !!(sharing & FILE_SHARE_DELETE);
-+    if (context->params.create.options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT))
-+        file->Flags |= FO_SYNCHRONOUS_IO;
++    if (kronos)
++    {
++        ULONG access = context->params.create.access;
++        ULONG sharing = context->params.create.sharing;
++
++        file->Flags = FO_GENERATE_AUDIT_ON_CLOSE;
++        file->ReadAccess = !!(access & (FILE_READ_DATA | FILE_EXECUTE));
++        file->WriteAccess = !!(access & (FILE_WRITE_DATA | FILE_APPEND_DATA));
++        file->DeleteAccess = !!(access & DELETE);
++        file->SharedRead = !!(sharing & FILE_SHARE_READ);
++        file->SharedWrite = !!(sharing & FILE_SHARE_WRITE);
++        file->SharedDelete = !!(sharing & FILE_SHARE_DELETE);
++        if (context->params.create.options & (FILE_SYNCHRONOUS_IO_ALERT | FILE_SYNCHRONOUS_IO_NONALERT))
++            file->Flags |= FO_SYNCHRONOUS_IO;
++    }
  
      device = IoGetAttachedDevice( device );
  
-     if (!(irp = IoAllocateIrp( device->StackSize, FALSE ))) return STATUS_NO_MEMORY;
- 
-     irpsp = IoGetNextIrpStackLocation( irp );
-+    access_state->RemainingDesiredAccess = context->params.create.access;
-+    access_state->OriginalDesiredAccess = context->params.create.access;
-+    security_context->AccessState = access_state;
-+    security_context->DesiredAccess = context->params.create.access;
-+    security_context->FullCreateOptions = context->params.create.options;
-+    options = (context->params.create.options & FILE_VALID_OPTION_FLAGS) | FO_REMOTE_ORIGIN;
-+
-     irpsp->MajorFunction = IRP_MJ_CREATE;
+@@ -570,6 +880,21 @@ static NTSTATUS dispatch_create( struct dispatch_context *context )
      irpsp->FileObject = file;
--    irpsp->Parameters.Create.SecurityContext = NULL;  /* FIXME */
--    irpsp->Parameters.Create.Options = context->params.create.options;
-+    irpsp->Parameters.Create.SecurityContext = security_context;
-+    irpsp->Parameters.Create.Options = options;
-+    security_context->FullCreateOptions = options;
+     irpsp->Parameters.Create.SecurityContext = NULL;  /* FIXME */
+     irpsp->Parameters.Create.Options = context->params.create.options;
++    if (kronos)
++    {
++        IO_SECURITY_CONTEXT *security_context = (IO_SECURITY_CONTEXT *)(file + 1);
++        ACCESS_STATE *access_state = (ACCESS_STATE *)(security_context + 1);
++        ULONG options = (context->params.create.options & FILE_VALID_OPTION_FLAGS) | FO_REMOTE_ORIGIN;
++
++        access_state->RemainingDesiredAccess = context->params.create.access;
++        access_state->OriginalDesiredAccess = context->params.create.access;
++        security_context->AccessState = access_state;
++        security_context->DesiredAccess = context->params.create.access;
++        security_context->FullCreateOptions = context->params.create.options;
++        irpsp->Parameters.Create.SecurityContext = security_context;
++        irpsp->Parameters.Create.Options = options;
++        security_context->FullCreateOptions = options;
++    }
      irpsp->Parameters.Create.ShareAccess = context->params.create.sharing;
      irpsp->Parameters.Create.FileAttributes = 0;
      irpsp->Parameters.Create.EaLength = 0;
-@@ -917,8 +1149,6 @@
+@@ -910,6 +1235,7 @@ static void unload_driver( struct wine_rb_entry *entry, void *context )
+ 
+     TRACE_(relay)( "\1Ret  driver unload %p (obj=%p)\n", driver->driver_obj.DriverUnload, &driver->driver_obj );
+ 
++    clear_kronos_driver( &driver->driver_obj, NULL );
+     FreeLibrary( ldr->DllBase );
+     IoDeleteDriver( &driver->driver_obj );
+ 
+@@ -917,8 +1243,6 @@ static void unload_driver( struct wine_rb_entry *entry, void *context )
      CloseServiceHandle( (void *)service_handle );
  }
  
@@ -312,10 +468,19 @@
  /***********************************************************************
   *           wine_ntoskrnl_main_loop   (Not a Windows API)
   */
-@@ -2074,6 +2304,23 @@
+@@ -1676,6 +2000,7 @@ void WINAPI IoDeleteDriver( DRIVER_OBJECT *driver_object )
+ {
+     TRACE( "(%p)\n", driver_object );
+ 
++    clear_kronos_driver( driver_object, NULL );
+     EnterCriticalSection( &drivers_cs );
+     wine_rb_remove_key( &wine_drivers, &driver_object->DriverName );
+     LeaveCriticalSection( &drivers_cs );
+@@ -2073,6 +2398,23 @@ void WINAPI IoRegisterDriverReinitialization( PDRIVER_OBJECT obj, PDRIVER_REINIT
+     FIXME( "stub: %p %p %p\n", obj, reinit, context );
  }
  
- /***********************************************************************
++/***********************************************************************
 + *           IoRegisterBootDriverCallback   (NTOSKRNL.EXE.@)
 + */
 +NTSTATUS WINAPI IoRegisterBootDriverCallback( void *callback, void *context )
@@ -332,11 +497,10 @@
 +    FIXME( "stub: %p\n", callback );
 +}
 +
-+/***********************************************************************
+ /***********************************************************************
   *           IoRegisterBootDriverReinitialization   (NTOSKRNL.EXE.@)
   */
- void WINAPI IoRegisterBootDriverReinitialization(DRIVER_OBJECT *driver, PDRIVER_REINITIALIZE proc, void *ctx)
-@@ -3032,6 +3279,52 @@
+@@ -3032,6 +3374,52 @@ KAFFINITY WINAPI KeSetSystemAffinityThreadEx(KAFFINITY affinity)
              ? 0 : thread->user_affinity;
  }
  
@@ -389,10 +553,11 @@
  
  /***********************************************************************
   *           KeRevertToUserAffinityThread   (NTOSKRNL.EXE.@)
-@@ -3060,6 +3353,36 @@
+@@ -3059,6 +3447,36 @@ void WINAPI KeRevertToUserAffinityThreadEx(KAFFINITY affinity)
+     thread->user_affinity = affinity;
  }
  
- /***********************************************************************
++/***********************************************************************
 + *           KeRevertToUserGroupAffinityThread   (NTOSKRNL.EXE.@)
 + */
 +void WINAPI KeRevertToUserGroupAffinityThread( GROUP_AFFINITY *PreviousAffinity )
@@ -422,11 +587,10 @@
 +              new.Mask, new.Group, status );
 +}
 +
-+/***********************************************************************
+ /***********************************************************************
   *           KeRegisterBugCheckCallback   (NTOSKRNL.EXE.@)
   */
- BOOLEAN WINAPI KeRegisterBugCheckCallback(void *record, void *routine,
-@@ -3649,46 +3972,128 @@
+@@ -3649,46 +4067,166 @@ void WINAPI PsRevertToSelf(void)
  }
  
  
@@ -436,6 +600,11 @@
 +    BOOL ret = FALSE;
 +
 +    EnterCriticalSection( &process_notify_cs );
++    if (!kronos_driver_object)
++    {
++        LeaveCriticalSection( &process_notify_cs );
++        return FALSE;
++    }
 +    for (i = 0; i < *count; i++)
 +        if (array[i] == routine) break;
 +
@@ -460,12 +629,32 @@
 +    return ret;
 +}
 +
++static NTSTATUS set_create_process_notify_routine( PCREATE_PROCESS_NOTIFY_ROUTINE_EX callback,
++                                                   BOOLEAN remove, BOOL kronos )
++{
++    if (!kronos)
++    {
++        FIXME( "stub: %p %d\n", callback, remove );
++        return STATUS_SUCCESS;
++    }
++    TRACE( "%p %d\n", callback, remove );
++    if (!callback || !update_notify_routine( (void **)create_process_notify_routines_ex,
++                                             &create_process_notify_routine_count_ex, (void *)callback, remove ))
++        return remove ? STATUS_PROCEDURE_NOT_FOUND : STATUS_INSUFFICIENT_RESOURCES;
++    return STATUS_SUCCESS;
++}
++
  /***********************************************************************
   *           PsSetCreateProcessNotifyRoutine   (NTOSKRNL.EXE.@)
   */
  NTSTATUS WINAPI PsSetCreateProcessNotifyRoutine( PCREATE_PROCESS_NOTIFY_ROUTINE callback, BOOLEAN remove )
  {
 -    FIXME( "stub: %p %d\n", callback, remove );
++    if (!is_kronos_caller())
++    {
++        FIXME( "stub: %p %d\n", callback, remove );
++        return STATUS_SUCCESS;
++    }
 +    TRACE( "%p %d\n", callback, remove );
 +    if (!callback || !update_notify_routine( (void **)create_process_notify_routines,
 +                                             &create_process_notify_routine_count, (void *)callback, remove ))
@@ -480,11 +669,8 @@
  NTSTATUS WINAPI PsSetCreateProcessNotifyRoutineEx( PCREATE_PROCESS_NOTIFY_ROUTINE_EX callback, BOOLEAN remove )
  {
 -    FIXME( "stub: %p %d\n", callback, remove );
-+    TRACE( "%p %d\n", callback, remove );
-+    if (!callback || !update_notify_routine( (void **)create_process_notify_routines_ex,
-+                                             &create_process_notify_routine_count_ex, (void *)callback, remove ))
-+        return remove ? STATUS_PROCEDURE_NOT_FOUND : STATUS_INSUFFICIENT_RESOURCES;
-     return STATUS_SUCCESS;
+-    return STATUS_SUCCESS;
++    return set_create_process_notify_routine( callback, remove, is_kronos_caller() );
  }
  
 +/***********************************************************************
@@ -495,24 +681,28 @@
 +{
 +    TRACE( "%lu %p %d\n", notify_type, callback, remove );
 +    if (notify_type) return STATUS_INVALID_PARAMETER;
-+    return PsSetCreateProcessNotifyRoutineEx( callback, remove );
++    return set_create_process_notify_routine( callback, remove, is_kronos_caller() );
 +}
- 
- /***********************************************************************
-  *           PsSetCreateThreadNotifyRoutine   (NTOSKRNL.EXE.@)
-  */
--NTSTATUS WINAPI PsSetCreateThreadNotifyRoutine( PCREATE_THREAD_NOTIFY_ROUTINE NotifyRoutine )
-+NTSTATUS WINAPI PsSetCreateThreadNotifyRoutine( PCREATE_THREAD_NOTIFY_ROUTINE routine )
- {
--    FIXME( "stub: %p\n", NotifyRoutine );
--    return STATUS_SUCCESS;
++
++static NTSTATUS set_create_thread_notify_routine( PCREATE_THREAD_NOTIFY_ROUTINE routine, BOOL kronos )
++{
 +    void **array = (void **)create_thread_notify_routines;
 +    unsigned int i;
 +
++    if (!kronos)
++    {
++        FIXME( "stub: %p\n", routine );
++        return STATUS_SUCCESS;
++    }
 +    TRACE( "%p\n", routine );
 +    if (!routine) return STATUS_INVALID_PARAMETER;
 +
 +    EnterCriticalSection( &process_notify_cs );
++    if (!kronos_driver_object)
++    {
++        LeaveCriticalSection( &process_notify_cs );
++        return STATUS_SUCCESS;
++    }
 +    for (i = 0; i < create_thread_notify_routine_count; i++)
 +        if (array[i] == (void *)routine) break;
 +
@@ -527,11 +717,19 @@
 +        LeaveCriticalSection( &process_notify_cs );
 +        return STATUS_SUCCESS;
 +    }
-+    else
-+    {
-+        LeaveCriticalSection( &process_notify_cs );
-+        return STATUS_INSUFFICIENT_RESOURCES;
-+    }
++    LeaveCriticalSection( &process_notify_cs );
++    return STATUS_INSUFFICIENT_RESOURCES;
++}
+ 
+ /***********************************************************************
+  *           PsSetCreateThreadNotifyRoutine   (NTOSKRNL.EXE.@)
+  */
+-NTSTATUS WINAPI PsSetCreateThreadNotifyRoutine( PCREATE_THREAD_NOTIFY_ROUTINE NotifyRoutine )
++NTSTATUS WINAPI PsSetCreateThreadNotifyRoutine( PCREATE_THREAD_NOTIFY_ROUTINE routine )
+ {
+-    FIXME( "stub: %p\n", NotifyRoutine );
+-    return STATUS_SUCCESS;
++    return set_create_thread_notify_routine( routine, is_kronos_caller() );
  }
  
 +/***********************************************************************
@@ -543,7 +741,7 @@
 +    if (notify_type > 1) return STATUS_INVALID_PARAMETER;
 +    if (!notify_type)
 +        FIXME( "PsCreateThreadNotifyNonSystem routine %p is not called on the new thread\n", routine );
-+    return PsSetCreateThreadNotifyRoutine( routine );
++    return set_create_thread_notify_routine( routine, is_kronos_caller() );
 +}
  
  /***********************************************************************
@@ -554,6 +752,11 @@
  {
 -    FIXME( "stub: %p\n", NotifyRoutine );
 -    return STATUS_SUCCESS;
++    if (!is_kronos_caller())
++    {
++        FIXME( "stub: %p\n", routine );
++        return STATUS_SUCCESS;
++    }
 +    TRACE( "%p\n", routine );
 +    return routine && update_notify_routine( (void **)create_thread_notify_routines,
 +                                             &create_thread_notify_routine_count,
@@ -565,10 +768,11 @@
  /***********************************************************************
   *           PsRemoveLoadImageNotifyRoutine  (NTOSKRNL.EXE.@)
   */
-@@ -3908,6 +4313,71 @@
+@@ -3907,6 +4445,71 @@ ULONG WINAPI KeGetCurrentProcessorNumberEx(PPROCESSOR_NUMBER process_number)
+     return cur_number;
  }
  
- /***********************************************************************
++/***********************************************************************
 + *          KeGetProcessorIndexFromNumber   (NTOSKRNL.EXE.@)
 + */
 +ULONG WINAPI KeGetProcessorIndexFromNumber( const PROCESSOR_NUMBER *number )
@@ -633,11 +837,10 @@
 +    return STATUS_INVALID_PARAMETER;
 +}
 +
-+/***********************************************************************
+ /***********************************************************************
   *          KeQueryGroupAffinity   (NTOSKRNL.EXE.@)
   */
- KAFFINITY WINAPI KeQueryGroupAffinity(USHORT group_number)
-@@ -4339,6 +4809,100 @@
+@@ -4339,6 +4942,100 @@ static LDR_DATA_TABLE_ENTRY *find_ldr_module( HMODULE module )
      return ldr;
  }
  
@@ -738,7 +941,7 @@
  /* convert PE image VirtualAddress to Real Address */
  static inline void *get_rva( HMODULE module, DWORD va )
  {
-@@ -4351,14 +4915,53 @@
+@@ -4351,14 +5048,54 @@ static void WINAPI ldr_notify_callback(ULONG reason, LDR_DLL_NOTIFICATION_DATA *
      IMAGE_BASE_RELOCATION *rel, *end;
      SYSTEM_BASIC_INFORMATION info;
      IMAGE_NT_HEADERS *nt;
@@ -753,6 +956,7 @@
 +    if (reason == LDR_DLL_NOTIFICATION_REASON_UNLOADED)
 +    {
 +        module = data->Unloaded.DllBase;
++        clear_kronos_driver( NULL, module );
 +
 +        EnterCriticalSection( &kldr_cs );
 +        for (cur = PsLoadedModuleList.Flink; cur != &PsLoadedModuleList; cur = cur->Flink)
@@ -792,27 +996,77 @@
      nt = RtlImageNtHeader( module );
      base = (char *)nt->OptionalHeader.ImageBase;
      if (!(delta = (char *)module - base)) return;
-@@ -4542,6 +5145,7 @@
+@@ -4424,8 +5161,27 @@ static WCHAR *get_windir_path( const WCHAR *path )
+     return ret;
+ }
+ 
++static void identify_kronos_driver( DRIVER_OBJECT *driver, const WCHAR *name, HMODULE module )
++{
++    const IMAGE_NT_HEADERS *nt;
++
++    if (wcsicmp( name, L"lumen_randgrid_sat" )) return;
++    nt = RtlImageNtHeader( module );
++    if (nt->FileHeader.TimeDateStamp != 0x67db19ac || nt->OptionalHeader.SizeOfImage != KRONOS_IMAGE_SIZE)
++    {
++        ERR( "unknown Randgrid.sys build (timestamp %#lx, size %#lx), its workarounds are disabled\n",
++             nt->FileHeader.TimeDateStamp, nt->OptionalHeader.SizeOfImage );
++        return;
++    }
++
++    EnterCriticalSection( &process_notify_cs );
++    kronos_driver_object = driver;
++    WritePointerRelease( &kronos_base, module );
++    LeaveCriticalSection( &process_notify_cs );
++}
++
+ /* load the .sys module for a device driver */
+-static HMODULE load_driver( const WCHAR *driver_name, const UNICODE_STRING *keyname )
++static HMODULE load_driver( DRIVER_OBJECT *driver, const WCHAR *driver_name, const UNICODE_STRING *keyname )
+ {
+     static const WCHAR driversW[] = {'\\','d','r','i','v','e','r','s','\\',0};
+     static const WCHAR systemrootW[] = {'\\','S','y','s','t','e','m','R','o','o','t','\\',0};
+@@ -4498,6 +5254,10 @@ static HMODULE load_driver( const WCHAR *driver_name, const UNICODE_STRING *keyn
+ 
+     module = LoadLibraryExW( str, 0, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS );
+ 
++    /* The loader notification maintains only the new module-list export.
++     * The returned module belongs to this service, unlike dependency notifications. */
++    if (module) identify_kronos_driver( driver, driver_name, module );
++
+     if (module && load_image_notify_routine_count)
+     {
+         UNICODE_STRING module_name;
+@@ -4542,19 +5302,27 @@ static NTSTATUS WINAPI init_driver( DRIVER_OBJECT *driver_object, UNICODE_STRING
  {
      unsigned int i;
      NTSTATUS status;
 +    LDR_DATA_TABLE_ENTRY *entry;
      const IMAGE_NT_HEADERS *nt;
      const WCHAR *driver_name;
++    BOOL kronos;
      HMODULE module;
-@@ -4554,7 +5158,10 @@
+ 
+     /* Retrieve driver name from the keyname */
+     driver_name = wcsrchr( keyname->Buffer, '\\' );
+     driver_name++;
+ 
+-    module = load_driver( driver_name, keyname );
++    module = load_driver( driver_object, driver_name, keyname );
      if (!module)
          return STATUS_DLL_INIT_FAILED;
  
 -    driver_object->DriverSection = find_ldr_module( module );
-+    if ((entry = add_loaded_module( module, NULL, NULL )))
-+        driver_object->DriverSection = entry;
-+    else if (!(driver_object->DriverSection = find_ldr_module( module )))
-+        return STATUS_DLL_INIT_FAILED;
++    EnterCriticalSection( &process_notify_cs );
++    kronos = driver_object == kronos_driver_object;
++    LeaveCriticalSection( &process_notify_cs );
++
++    entry = add_loaded_module( module, NULL, NULL );
++    driver_object->DriverSection = kronos && entry ? entry : find_ldr_module( module );
++    if (kronos && !driver_object->DriverSection) return STATUS_DLL_INIT_FAILED;
      driver_object->DriverStart = ((LDR_DATA_TABLE_ENTRY *)driver_object->DriverSection)->DllBase;
      driver_object->DriverSize = ((LDR_DATA_TABLE_ENTRY *)driver_object->DriverSection)->SizeOfImage;
  
-@@ -4870,13 +5477,36 @@
+@@ -4870,13 +5638,44 @@ PEB32 * WINAPI PsGetProcessWow64Process(PEPROCESS process)
  /*********************************************************************
   *           MmCopyMemory    (NTOSKRNL.@)
   */
@@ -822,11 +1076,19 @@
  {
 -    FIXME("target %p, source %s, size %Iu, flags %#lx, copied %p stub.\n",
 -            target, wine_dbgstr_longlong(source.PhysicalAddress.QuadPart), size, flags, copied);
-+    TRACE( "target %p, source %I64x, size %Iu, flags %#lx, bytes_copied %p.\n",
-+           target, source.PhysicalAddress.QuadPart, size, flags, bytes_copied );
++    if (!is_kronos_caller())
++    {
++        FIXME("target %p, source %s, size %Iu, flags %#lx, copied %p stub.\n",
++              target, wine_dbgstr_longlong(source.PhysicalAddress.QuadPart), size, flags, bytes_copied);
++        *bytes_copied = 0;
++        return STATUS_NOT_IMPLEMENTED;
++    }
  
 -    *copied = 0;
 -    return STATUS_NOT_IMPLEMENTED;
++    TRACE( "target %p, source %I64x, size %Iu, flags %#lx, bytes_copied %p.\n",
++           target, source.PhysicalAddress.QuadPart, size, flags, bytes_copied );
++
 +    if (bytes_copied) *bytes_copied = 0;
 +    if (!target || !size) return STATUS_INVALID_PARAMETER;
 +
@@ -854,7 +1116,7 @@
  }
  
  /*********************************************************************
-@@ -5277,6 +5907,11 @@
+@@ -5277,6 +6076,11 @@ BOOL WINAPI VslGetSecurePciEnabled(void)
      return TRUE;
  }
  
@@ -866,7 +1128,7 @@
  /*****************************************************
   *           DllMain
   */
-@@ -5284,6 +5919,7 @@
+@@ -5284,6 +6088,7 @@ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, LPVOID reserved )
  {
      static void *handler;
      LARGE_INTEGER count;
@@ -874,7 +1136,7 @@
  
      switch(reason)
      {
-@@ -5296,6 +5932,10 @@
+@@ -5296,6 +6101,10 @@ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, LPVOID reserved )
          NtBuildNumber = NtCurrentTeb()->Peb->OSBuildNumber;
          ntoskrnl_heap = HeapCreate( HEAP_CREATE_ENABLE_EXECUTE, 0, 0 );
          dpc_call_tls_index = TlsAlloc();
@@ -885,7 +1147,7 @@
          LdrRegisterDllNotification( 0, ldr_notify_callback, NULL, &ldr_notify_cookie );
          break;
      case DLL_PROCESS_DETACH:
-@@ -5306,6 +5946,9 @@
+@@ -5306,6 +6115,9 @@ BOOL WINAPI DllMain( HINSTANCE inst, DWORD reason, LPVOID reserved )
          if (dpc_call_tp)
              CloseThreadpool(dpc_call_tp);
  

@@ -8,25 +8,25 @@ final autoreconf/make_requests step.
 Patch order
 -----------
 
-0001-ntoskrnl-driver-hosting.patch
-    r6 ntoskrnl driver-hosting and Steam-like process/file support:
-    - synthetic PsLoadedModuleList with add_loaded_module/find_ldr_module
-    - native/.sys/hal.dll/ci.dll loader-notification tracking and cleanup
+0001-ntoskrnl-host-kronos-driver.patch
+    Applies only to service lumen_randgrid_sat with timestamp 0x67db19ac and
+    SizeOfImage 0x5c2000. Other drivers keep GE's behaviour, also in the same
+    process. For the Kronos driver:
     - file create security/access-state setup and FILE_OBJECT flags
-    - synthetic process/thread notification registration and dispatch
+    - process/thread notification registration and dispatch
+    - MmCopyMemory (virtual copy; others get GE's stub)
+    - DriverSection taken from the PsLoadedModuleList entry
+    - C:\bo7-poke.on-gated process-table pointer write in create
+    - vectored_handler execute-AV-at-NULL workaround returning 1
+    For every driver, new exports only:
+    - PsLoadedModuleList, filled from loader notifications
     - KeGetProcessorIndexFromNumber / KeGetProcessorNumberFromIndex
     - KeSetSystemGroupAffinityThread / KeRevertToUserGroupAffinityThread
-    - MmCopyMemory (virtual copy, replacing the GE ACE stub)
     - IoRegisterBootDriverCallback / IoUnregisterBootDriverCallback stubs
     - PsSetCreateProcessNotifyRoutineEx2 / PsSetCreateThreadNotifyRoutineEx
-    - PsLoadedModuleList data export and related ntoskrnl.exe.spec exports
+      (they do nothing for other drivers)
 
-0002-ntoskrnl-randgrid-workarounds.patch
-    Exact-build-gated Randgrid.sys workarounds:
-    - lumen_randgrid_sat timestamp 0x67db19ac / SizeOfImage 0x5c2000 gate
-    - C:\bo7-poke.on-gated Randgrid process-table pointer write in create
-    - Randgrid unload clearing of base/end globals
-    - vectored_handler execute-AV-at-NULL workaround returning 1
+0002 (Randgrid workarounds) was merged into 0001.
 
 0003-ntdll-dispatcher-shape.patch
     - KiUserExceptionDispatcher call at offset +0x29 with 4-byte NOP padding
@@ -40,7 +40,7 @@ Patch order
 0005-ci-dll.patch
     - Adds dlls/ci (native-subsystem PE stub) and WINE_CONFIG_MAKEFILE(dlls/ci).
     - Exports CiFreePolicyInfo @3 (no-op) and CiValidateFileObject @8
-      (returns STATUS_SUCCESS), matching the stub imported by Randgrid.sys.
+      (logs a FIXME and returns STATUS_SUCCESS), matching the stub imported by Randgrid.sys.
 
 0006 (bcrypt P-224) was dropped. The game asks for the nistP224 curve once and
 runs without it.
