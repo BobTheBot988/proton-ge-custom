@@ -1,0 +1,84 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: BobTheBot988 <197279563+BobTheBot988@users.noreply.github.com>
+Date: Sun, 27 Dec 2026 00:00:00 +0000
+Subject: [PATCH] vkd3d: Relax small heap alignment for Black Ops 7.
+
+Call of Duty: Black Ops 7 creates about 2,000 small heaps (64 KiB to 1.5 MiB)
+with 4 MiB alignment. Only four fit in each 16 MiB chunk, so about 326 MiB of
+data took about 8 GiB of VRAM and the game crashed on an 8 GiB RTX 3070 Laptop
+GPU. With the alignment lowered the same data fits in about 25 chunks.
+
+This is enabled for this game only. It can be tried in others with
+VKD3D_CONFIG=relax_small_heap_alignment.
+
+Caveat: a game that places an MSAA texture in a heap smaller than D3D12 reports
+as needed could fail to create it.
+---
+ README.md                                    |    2 ++
+ include/private/config_flag_decl.h           |    1 +
+ include/private/config_flags.h               |    2 +-
+ libs/vkd3d/heap.c                            |   10 ++++++++++
+ libs/vkd3d/vkd3d_proton_app_workarounds.json |    4 ++++
+ 5 files changed, 18 insertions(+), 1 deletion(-)
+
+--- a/README.md
++++ b/README.md
+@@ -214,6 +214,8 @@
+       so it should not be a real issue even on lower VRAM cards.
+     - `force_host_cached` - Forces all host visible allocations to be CACHED, which greatly accelerates captures.
+     - `no_invariant_position` - Avoids workarounds for invariant position. The workaround is enabled by default.
++    - `relax_small_heap_alignment` - Lowers the alignment of heaps which are smaller than it, down to 64 KiB.
++      Saves VRAM in applications which create many small heaps with 4 MiB alignment.
+  - `VKD3D_DEBUG` - controls the debug level for log messages produced by
+    vkd3d-proton. Accepts the following values: none, err, info, fixme, warn, trace.
+  - `VKD3D_SHADER_DEBUG` - controls the debug level for log messages produced by
+--- a/include/private/config_flag_decl.h
++++ b/include/private/config_flag_decl.h
+@@ -76,3 +76,4 @@
+ VKD3D_DECL_CONFIG("descriptor_heap_robustness", DESCRIPTOR_HEAP_ROBUSTNESS)
+ VKD3D_DECL_CONFIG("no_default_heap_robustness", NO_DEFAULT_HEAP_ROBUSTNESS)
+ VKD3D_DECL_CONFIG("clear_table_offsets_on_rebind", CLEAR_TABLE_OFFSETS_ON_REBIND)
++VKD3D_DECL_CONFIG("relax_small_heap_alignment", RELAX_SMALL_HEAP_ALIGNMENT)
+--- a/include/private/config_flags.h
++++ b/include/private/config_flags.h
+@@ -31,7 +31,7 @@
+ 	 * we may end up with stray uninitialized bits which can subtly break bitwise operations later.
+ 	 * Adding more configs will cause the static assert below to fail,
+ 	 * which indicates the need to subtract a reserved bit. */
+-	uint32_t reserved0 : 20;
++	uint32_t reserved0 : 19;
+ };
+ 
+ STATIC_ASSERT(sizeof(struct vkd3d_config_flags_bitfield) == 12);
+--- a/libs/vkd3d/heap.c
++++ b/libs/vkd3d/heap.c
+@@ -330,6 +330,16 @@
+     alloc_info.heap_desc = heap->desc;
+     alloc_info.host_ptr = host_address;
+ 
++    /* A heap can only hold resources whose alignment does not exceed its size. Aligning a smaller
++     * heap any further only wastes space in suballocator chunks. Only lower the alignment we
++     * allocate with, GetDesc() must still return what the application asked for. */
++    if (VKD3D_CONFIG_FLAG_IS_SET(RELAX_SMALL_HEAP_ALIGNMENT) &&
++            alloc_info.heap_desc.SizeInBytes < alloc_info.heap_desc.Alignment)
++    {
++        alloc_info.heap_desc.Alignment = max((uint32_t)D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
++                1u << vkd3d_log2i((uint32_t)alloc_info.heap_desc.SizeInBytes));
++    }
++
+     if ((alloc_info.heap_desc.Flags & D3D12_HEAP_FLAG_DENY_BUFFERS) &&
+         d3d12_device_allow_image_heap_suballocation(device))
+     {
+--- a/libs/vkd3d/vkd3d_proton_app_workarounds.json
++++ b/libs/vkd3d/vkd3d_proton_app_workarounds.json
+@@ -90,6 +90,10 @@
+       "name" : "Starfield.exe"
+     },
+     {
++      "configEnable" : [ "RELAX_SMALL_HEAP_ALIGNMENT" ],
++      "name" : "cod25-cod.exe"
++    },
++    {
+       "applicationFeatures" : [ "NO_DEFAULT_DXR_ON_DECK_AND_FRAME" ],
+       "name" : "P3R.exe"
+     },

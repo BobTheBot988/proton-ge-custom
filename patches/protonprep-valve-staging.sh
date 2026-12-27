@@ -89,6 +89,7 @@ apply_all_in_dir() {
     echo "VKD3D-PROTON: dxbc-spirv: upstream fix for the cache above, 05f37887 (shader miscompiles in 11-15, #1032)"
     echo "VKD3D-PROTON: disable VK_EXT_descriptor_heap on NVIDIA's driver (black scene with only the HUD visible, vkd3d-proton#2872), PROTON_VKD3D_DESCRIPTOR_HEAP=1 keeps it"
     echo "VKD3D-PROTON: skip the present when Wine's managed swapchain has no free image (ARC Raiders crash on Wine-Wayland, #1141)"
+    echo "VKD3D-PROTON: relax small heap alignment for Call of Duty: Black Ops 7 (8 GB of VRAM for 326 MB of small heaps, then a crash)"
     apply_all_in_dir "../patches/vkd3d-proton/"
     popd
 
