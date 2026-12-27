@@ -34,13 +34,7 @@ Patch order
     - NtQuerySystemInformation classes 145 (SystemSecureBootInformation) and
       165 (SystemIsolatedUserModeInformation), returning zeroed data
 
-0004-win32u-WDDM_2_7_CAPS-HAGS.patch
-    - Overrides KMTQAITYPE_WDDM_2_7_CAPS (type 70) query behavior:
-      WINEHAGS unset/empty/leading '0' -> STATUS_NOT_IMPLEMENTED;
-      WINEHAGS nonzero -> STATUS_SUCCESS with caps 0x7 (HwSchSupported,
-      HwSchEnabled, HwSchEnabledByDefault).
-    - Replaces Wine 11.0/GE's existing type-70 handler with the r6 gate;
-      the raw r6 patch would duplicate the case label.
+0004 (win32u HAGS override) was dropped; GE's own HAGS handling is used again.
 
 0005-ci-dll.patch
     - Adds dlls/ci (native-subsystem PE stub) and WINE_CONFIG_MAKEFILE(dlls/ci).
@@ -69,18 +63,26 @@ Patch order
 Runtime notes
 -------------
 
-- Proton automatically defaults `WINEHAGS=1` and creates
-  `C:\bo7-poke.on` when launching `KronosLauncher.exe`, `cod25-cod.exe` or
-  `codcrashhandler.exe`; `WINEHAGS=0` still disables HAGS reporting. For
-  standalone Wine, run with `WINEHAGS=1` yourself (e.g. Steam launch option
-  `WINEHAGS=1 %command%`) and create the marker with
+- `proton` sets up the launch automatically when `KronosLauncher.exe`,
+  `cod25-cod.exe` or `codcrashhandler.exe` is on its command line. Other games
+  are not affected. It:
+  - adds the DLL override `xinput9_1_0=n,b`, so the Kronos `XINPUT9_1_0.dll`
+    in the game folder is loaded instead of Wine's builtin. It is left alone
+    when your `WINEDLLOVERRIDES` already names `xinput9_1_0`;
+  - sets `WINE_DISABLE_HARDWARE_SCHEDULING=1`, unless you already set that
+    variable or `WINE_ENABLE_HARDWARE_SCHEDULING`;
+  - creates `C:\bo7-poke.on`, which enables the Randgrid process-table
+    workaround;
+  - sets `HKCU\Software\Kronos\Launcher\GameDir` from `KRONOS_GAME_DIR`, or
+    from a `cod25` folder next to `KronosLauncher.exe`, when the current value
+    does not contain that path, e.g. launch option
+    `KRONOS_GAME_DIR="/media/games/BO7-Kronos/Kronos Depot Downloader/cod25" %command%`.
+- `WINEHAGS` is no longer read. GE reports hardware scheduling as enabled on
+  the NVIDIA proprietary driver unless `WINE_DISABLE_HARDWARE_SCHEDULING` is
+  set; on other drivers only with `WINE_ENABLE_HARDWARE_SCHEDULING=1`.
+- For standalone Wine none of this is automatic; set the override and
+  environment yourself and create the marker with
   `touch "$WINEPREFIX/drive_c/bo7-poke.on"`.
-- Proton also populates `HKCU\Software\Kronos\Launcher\GameDir` when
-  `KRONOS_GAME_DIR` points at a `cod25` directory (or when `cod25` sits next
-  to `KronosLauncher.exe`), e.g. launch option
-  `KRONOS_GAME_DIR="/media/games/BO7-Kronos/Kronos Depot Downloader/cod25" %command%`.
-- The registry value HwSchMode=2 is an independent NVIDIA/Streamline
-  compatibility hint and does not replace the WineHAGS query.
 - Existing prefixes need `wineboot -u` after switching to this Wine build so
   the new builtin ci.dll is copied into system32; fresh prefixes get it
   automatically. Do not set a `ci=native` override unless using the standalone

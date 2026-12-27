@@ -3225,7 +3225,12 @@ class Session:
             g_compatdata.setup_prefix()
 
         if self.is_bo7_kronos_launch():
-            self.env.setdefault("WINEHAGS", "1")
+            if ("WINE_DISABLE_HARDWARE_SCHEDULING" not in self.env and
+                    "WINE_ENABLE_HARDWARE_SCHEDULING" not in self.env):
+                self.env["WINE_DISABLE_HARDWARE_SCHEDULING"] = "1"
+            # Kronos is the xinput9_1_0.dll in the game folder
+            if "xinput9_1_0" not in self.env.get("WINEDLLOVERRIDES", "").lower():
+                self.dlloverrides["xinput9_1_0"] = "n,b"
             if file_exists(g_compatdata.prefix_dir, follow_symlinks=True):
                 poke_file = os.path.join(g_compatdata.prefix_dir, "drive_c", "bo7-poke.on")
                 try:
@@ -3237,15 +3242,23 @@ class Session:
                 game_dir = self.bo7_kronos_game_dir()
                 if game_dir:
                     win_game_dir = "Z:" + game_dir.replace("/", "\\")
+                    current = ""
                     try:
-                        current = subprocess.check_output(
+                        query = subprocess.run(
                             [g_proton.wine_bin, "reg", "query", r"HKCU\Software\Kronos\Launcher", "/v", "GameDir"],
-                            env=self.env, stderr=subprocess.DEVNULL, text=True)
-                    except Exception:
-                        current = ""
+                            env=self.env, stdout=subprocess.PIPE, stderr=self.log_file,
+                            text=True, errors="replace")
+                        if query.returncode == 0:
+                            current = query.stdout
+                        elif query.returncode != 1: # 1: the value does not exist yet
+                            log("BO7 GameDir query failed with exit code " + str(query.returncode))
+                    except OSError as e:
+                        log("BO7 GameDir query failed: " + str(e))
                     if win_game_dir not in current:
-                        self.run_proc([g_proton.wine_bin, "reg", "add", r"HKCU\Software\Kronos\Launcher",
-                                       "/v", "GameDir", "/t", "REG_SZ", "/d", win_game_dir, "/f"])
+                        rc = self.run_proc([g_proton.wine_bin, "reg", "add", r"HKCU\Software\Kronos\Launcher",
+                                            "/v", "GameDir", "/t", "REG_SZ", "/d", win_game_dir, "/f"])
+                        if rc:
+                            log("BO7 GameDir could not be set, reg add exit code " + str(rc))
 
         g_compatdata.sync_appcache()
 
