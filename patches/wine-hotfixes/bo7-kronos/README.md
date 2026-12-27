@@ -54,6 +54,18 @@ Patch order
       mapping. Curve-specific P-256/P-384/P-521 blobs retain their magic;
       generic provider blobs now use the Windows generic magic values.
 
+0007 is reserved for another patch and is intentionally absent.
+
+0008-winhttp-accept-enable-http-protocol-on-session.patch
+    - Unmodified logic from upstream Wine commit 8fec74dd9e63 by Hans
+      Leidekker (17 March 2026), backported into Valve Wine 11.0's
+      session_set_option(): WinHttpSetOption(WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL)
+      now succeeds on session handles.
+    - Without it cod25-cod.exe crashed with error 0x00001338 before loading
+      any graphics (seen on this branch at 7f8eaa58, gone with this patch).
+    - Fixes that crash only; it does not claim that online play or the whole
+      game works.
+
 Runtime notes
 -------------
 

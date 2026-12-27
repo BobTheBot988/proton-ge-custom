@@ -1,0 +1,37 @@
+From 8fec74dd9e63255217305b1ec76a7541d9de9315 Mon Sep 17 00:00:00 2001
+From: Hans Leidekker <hans@codeweavers.com>
+Date: Tue, 17 Mar 2026 10:54:31 +0100
+Subject: [PATCH] winhttp: Accept WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL on
+ session handles.
+
+[Backported to Valve's Wine 11.0: moved to match the older session_set_option().]
+Upstream commit: 8fec74dd9e63255217305b1ec76a7541d9de9315
+---
+--- a/dlls/winhttp/session.c
++++ b/dlls/winhttp/session.c
+@@ -274,16 +274,25 @@
+         }
+ 
+         buffer_size = *(DWORD *)buffer;
+         TRACE( "%#lx\n", buffer_size );
+         session->websocket_send_buffer_size = buffer_size;
+         return TRUE;
+     }
+ 
++    case WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL:
++        if (buflen != sizeof(DWORD))
++        {
++            SetLastError( ERROR_INSUFFICIENT_BUFFER );
++            return FALSE;
++        }
++        FIXME( "WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL: %lx\n", *(DWORD *)buffer );
++        return TRUE;
++
+     default:
+         FIXME( "unimplemented option %lu\n", option );
+         SetLastError( ERROR_WINHTTP_INVALID_OPTION );
+         return FALSE;
+     }
+ }
+ 
+ static const struct object_vtbl session_vtbl =
